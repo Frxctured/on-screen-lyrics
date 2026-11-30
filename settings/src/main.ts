@@ -350,10 +350,14 @@ async function start() {
   DEFAULTS = await invoke("default_settings");
   S = await invoke("get_settings");
   await rebase();
-  try { fonts = await invoke("list_fonts"); } catch (e) { console.error(e); }
   wizard = !S.setup_done;
   render();
+  // Wait one frame so the first paint is done before the window appears.
+  requestAnimationFrame(() => invoke("show_window"));
   touch(false); // show the overlay preview right away
+  // Font scan is slow; fill the dropdown once it arrives.
+  try { fonts = await invoke("list_fonts"); render(); } catch (e) { console.error(e); }
 }
 
-window.addEventListener("DOMContentLoaded", start);
+// Still show the (hidden) window if startup fails, so the app never runs invisibly.
+window.addEventListener("DOMContentLoaded", () => start().catch((e) => { console.error(e); invoke("show_window"); }));

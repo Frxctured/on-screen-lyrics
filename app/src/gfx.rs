@@ -418,10 +418,11 @@ impl Gfx {
     }
 
     /// Wrapped layout that shrinks (to 60 % at most) while it needs more than `MAX_ROWS` rows.
-    unsafe fn layout(&self, text: &str, fmt: &IDWriteTextFormat, size: f32) -> Result<(IDWriteTextLayout, f32)> {
+    /// `wrap` narrows the wrap width (fraction of the window), so a small line breaks where its big look does.
+    unsafe fn layout(&self, text: &str, fmt: &IDWriteTextFormat, size: f32, wrap: f32) -> Result<(IDWriteTextLayout, f32)> {
         unsafe {
             let utf16: Vec<u16> = text.encode_utf16().collect();
-            let avail = (self.w as f32 - 2.0 * SIDE).max(50.0);
+            let avail = (self.w as f32 - 2.0 * SIDE).max(50.0) * wrap;
             let layout = self.dw.CreateTextLayout(&utf16, fmt, avail, self.h as f32)?;
             let mut cur = size;
             loop {
@@ -450,8 +451,9 @@ impl Gfx {
                 let v = match old.remove(idx).filter(|v| !relayout && v.text == *text) {
                     Some(v) => LineView { from: ease(&v, p), ..v },
                     None => {
-                        let (small, hs) = self.layout(text, &self.fmt_small, self.s.font.inactive_size)?;
-                        let (big, hb) = self.layout(text, &self.fmt_big, self.s.font.active_size)?;
+                        let f = &self.s.font;
+                        let (small, hs) = self.layout(text, &self.fmt_small, f.inactive_size, (f.inactive_size / f.active_size).min(1.0))?;
+                        let (big, hb) = self.layout(text, &self.fmt_big, f.active_size, 1.0)?;
                         LineView { text: text.clone(), small, big, hs, hb, from: [f32::NAN; 3], to: [0.0; 3], bmp: None }
                     }
                 };
@@ -463,7 +465,7 @@ impl Gfx {
                 views.insert(*idx, v);
             }
             let credit = match &self.credit {
-                Some(c) => Some(self.layout(c, &self.fmt_credit, CREDIT_SIZE)?),
+                Some(c) => Some(self.layout(c, &self.fmt_credit, CREDIT_SIZE, 1.0)?),
                 None => None,
             };
             let total = y + credit.as_ref().map_or(0.0, |c| CREDIT_GAP + c.1);
@@ -564,6 +566,8 @@ impl Gfx {
                 ctx.PushLayer(&layer_params(self.w as f32, self.h as f32, alpha, None), None);
             }
             ctx.SetTransform(&m);
+            // Centre the layout box in the window; a narrowed small layout starts further right than SIDE.
+            let x = (self.w as f32 - layout.GetMaxWidth()) / 2.0;
             if outline > 0.0 {
                 self.line.SetColor(&line);
                 let r: IDWriteTextRenderer = OutlineRenderer {
@@ -575,10 +579,10 @@ impl Gfx {
                     base: m,
                 }
                 .into();
-                layout.Draw(None, &r, SIDE, 0.0)?;
+                layout.Draw(None, &r, x, 0.0)?;
             }
             self.fill.SetColor(&fill);
-            ctx.DrawTextLayout(Vector2 { X: SIDE, Y: 0.0 }, layout, &self.fill, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            ctx.DrawTextLayout(Vector2 { X: x, Y: 0.0 }, layout, &self.fill, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             ctx.SetTransform(&Matrix3x2::identity());
             if alpha < 0.999 {
                 ctx.PopLayer();

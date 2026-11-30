@@ -43,9 +43,9 @@ fn apply_preset(settings: Settings, name: String) -> Result<Settings, String> {
     settings.with_preset(&name).ok_or_else(|| format!("unknown preset {name}"))
 }
 
-/// Installed font families (English names), sorted.
+/// Installed font families (English names), sorted. Async so the scan runs off the main thread.
 #[tauri::command]
-fn list_fonts() -> Result<Vec<String>, String> {
+async fn list_fonts() -> Result<Vec<String>, String> {
     use windows::Win32::Graphics::DirectWrite::*;
     use windows::core::w;
     unsafe {
@@ -87,6 +87,13 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
             _ => Ok(()),
         }
     }
+}
+
+/// The window starts hidden (see tauri.conf.json); the page calls this after its first render to avoid a blank flash.
+#[tauri::command]
+fn show_window(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
 }
 
 #[tauri::command]
@@ -134,7 +141,7 @@ pub fn run() {
                 ipc::send(ipc::CMD_PREVIEW_OFF, &[]);
             }
         })
-        .invoke_handler(tauri::generate_handler![default_settings, get_settings, update_settings, apply_preset, list_fonts, set_autostart, close_app])
+        .invoke_handler(tauri::generate_handler![default_settings, get_settings, update_settings, apply_preset, list_fonts, set_autostart, show_window, close_app])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
