@@ -46,6 +46,50 @@ impl Anchor {
     }
 }
 
+/// Horizontal text alignment of a line.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl Align {
+    /// The side the second voice of a duet uses.
+    pub fn mirrored(self) -> Align {
+        match self {
+            Align::Left => Align::Right,
+            Align::Right => Align::Left,
+            Align::Center => Align::Center,
+        }
+    }
+}
+
+/// How the current line lights up when the lyrics have word timings.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Highlight {
+    #[default]
+    Word,
+    Line,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Profanity {
+    #[default]
+    Off,
+    /// `f***`
+    First,
+    /// `f**k`
+    FirstLast,
+}
+
+/// Background vocal lines use the other-lines font size times this.
+pub const BG_SCALE: f32 = 0.8;
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Position {
@@ -93,6 +137,14 @@ pub struct Style {
     pub shadow_opacity: f32,
     pub shadow_blur: f32,
     pub shadow_offset_y: f32,
+    /// `#RRGGBB` for the second voice of a duet, or empty to use the normal colours.
+    pub second_voice_color: String,
+    /// Width of the soft edge of the word-by-word wipe, in px. 0 is a hard edge.
+    pub wipe_softness: f32,
+    /// Glow around the sung text. Opacity 0 turns it off.
+    pub glow_color: String,
+    pub glow_size: f32,
+    pub glow_opacity: f32,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -108,6 +160,11 @@ impl Default for Style {
             shadow_opacity: 0.7,
             shadow_blur: 4.0,
             shadow_offset_y: 2.0,
+            second_voice_color: String::new(),
+            wipe_softness: 8.0,
+            glow_color: "#FFFFFF".into(),
+            glow_size: 8.0,
+            glow_opacity: 0.0,
         }
     }
 }
@@ -140,6 +197,17 @@ pub struct Settings {
     pub position: Position,
     pub lines_before: u32,
     pub lines_after: u32,
+    /// Where the main voice sits; a duet's second voice uses the mirrored side.
+    pub align: Align,
+    /// Per-group alignments. Equal to `align` unless the advanced options were used.
+    pub align_before: Align,
+    pub align_current: Align,
+    pub align_after: Align,
+    /// Settings window only: shows the per-group alignments.
+    pub show_advanced: bool,
+    pub highlight: Highlight,
+    pub show_background: bool,
+    pub profanity: Profanity,
     pub font: Font,
     pub style: Style,
     pub blur: Blur,
@@ -161,6 +229,14 @@ impl Default for Settings {
             position: Position::default(),
             lines_before: 1,
             lines_after: 1,
+            align: Align::Center,
+            align_before: Align::Center,
+            align_current: Align::Center,
+            align_after: Align::Center,
+            show_advanced: false,
+            highlight: Highlight::Word,
+            show_background: true,
+            profanity: Profanity::Off,
             font: Font::default(),
             style: Style::default(),
             blur: Blur::default(),
@@ -259,11 +335,17 @@ impl Settings {
         f.active_weight = f.active_weight.clamp(100, 900);
         f.inactive_weight = f.inactive_weight.clamp(100, 900);
         let st = &mut self.style;
-        for c in [&mut st.active_color, &mut st.inactive_color, &mut st.outline_color, &mut st.shadow_color] {
+        for c in [&mut st.active_color, &mut st.inactive_color, &mut st.outline_color, &mut st.shadow_color, &mut st.glow_color] {
             if !valid_hex(c) {
                 *c = "#FFFFFF".into();
             }
         }
+        if !valid_hex(&st.second_voice_color) {
+            st.second_voice_color.clear();
+        }
+        st.wipe_softness = clampf(st.wipe_softness, 0.0, 40.0);
+        st.glow_size = clampf(st.glow_size, 0.0, 40.0);
+        st.glow_opacity = clampf(st.glow_opacity, 0.0, 1.0);
         st.active_opacity = clampf(st.active_opacity, 0.0, 1.0);
         st.inactive_opacity = clampf(st.inactive_opacity, 0.0, 1.0);
         st.outline_active = clampf(st.outline_active, 0.0, 12.0);
@@ -288,10 +370,14 @@ impl Settings {
         let to_px = |v: f32, whole: f32| if p.unit == Unit::Percent { v / 100.0 * whole } else { v };
         let w = to_px(p.width, mw).clamp(200.0, mw) as u32;
         let lines = (self.lines_before + self.lines_after) as f32;
-        // Every line may wrap to 2 rows (MAX_ROWS in app/src/gfx.rs). The last term is room for the small source credit
-        // line some lyrics must show (12 px text).
+        // Every line may wrap to 2 rows (MAX_ROWS in app/src/gfx.rs), and up to two overlapping lines can be current at
+        // once. The last term is room for the small source credit line some lyrics must show (12 px text).
         let row = |size: f32| size * 1.4 * 2.0;
-        let content = row(self.font.active_size) + lines * (row(self.font.inactive_size) + 4.0) + 12.0 * 1.4 + 10.0;
+        let mut content = 2.0 * row(self.font.active_size) + lines * (row(self.font.inactive_size) + 4.0) + 12.0 * 1.4 + 10.0;
+        if self.show_background {
+            // One small background row under every line on screen.
+            content += (lines + 2.0) * (self.font.inactive_size * BG_SCALE * 1.4 + 4.0);
+        }
         let h = ((content + 2.0 * self.blur.glass_padding).ceil() as u32).clamp(60, mon_h);
         let (ox, oy) = (to_px(p.offset_x, mw), to_px(p.offset_y, mh));
         let x = match p.anchor.h() {
@@ -347,8 +433,16 @@ mod tests {
         base.sync_offset_ms = 250;
         base.glass_fps = 8;
         base.allow_capture = true;
+        base.align = Align::Right;
+        base.align_after = Align::Left;
+        base.show_advanced = true;
+        base.profanity = Profanity::First;
+        base.highlight = Highlight::Line;
+        base.show_background = false;
         for name in PRESETS {
             let s = base.with_preset(name).unwrap();
+            assert_eq!((s.align, s.align_after, s.show_advanced), (Align::Right, Align::Left, true));
+            assert_eq!((s.profanity, s.highlight, s.show_background), (Profanity::First, Highlight::Line, false));
             let mut clamped = s.clone();
             clamped.sanitize();
             assert_eq!(s, clamped, "preset {name} changes under sanitize");
@@ -404,6 +498,57 @@ mod tests {
         s.position.unit = Unit::Px;
         let r = s.window_rect(1920, 1200);
         assert!(r.x >= 0 && r.x as u32 + r.w <= 1920);
+    }
+
+    #[test]
+    fn new_fields_default_to_todays_look() {
+        let s = Settings::default();
+        assert_eq!((s.align, s.align_before, s.align_current, s.align_after), (Align::Center, Align::Center, Align::Center, Align::Center));
+        assert_eq!(s.style.second_voice_color, "");
+        assert_eq!(s.style.glow_opacity, 0.0);
+        assert_eq!(s.profanity, Profanity::Off);
+        assert_eq!(s.highlight, Highlight::Word);
+        assert!(s.show_background && !s.show_advanced);
+    }
+
+    #[test]
+    fn sanitize_new_fields() {
+        let mut s = Settings::default();
+        s.style.second_voice_color = "nope".into();
+        s.style.glow_color = "x".into();
+        s.style.wipe_softness = 1e9;
+        s.style.glow_size = -1.0;
+        s.style.glow_opacity = f32::NAN;
+        s.sanitize();
+        assert_eq!(s.style.second_voice_color, "");
+        assert_eq!(s.style.glow_color, "#FFFFFF");
+        assert_eq!((s.style.wipe_softness, s.style.glow_size, s.style.glow_opacity), (40.0, 0.0, 0.0));
+        s.style.second_voice_color = "#12ab34".into();
+        s.sanitize();
+        assert_eq!(s.style.second_voice_color, "#12ab34");
+    }
+
+    #[test]
+    fn background_room_in_window() {
+        let mut s = Settings::default();
+        let with = s.window_rect(1920, 1200).h;
+        s.show_background = false;
+        assert!(with > s.window_rect(1920, 1200).h);
+    }
+
+    #[test]
+    fn old_json_loads_with_new_defaults() {
+        let s: Settings = serde_json::from_str(r##"{"style":{"active_color":"#FF0000"}}"##).unwrap();
+        assert_eq!(s.style.active_color, "#FF0000");
+        assert_eq!((s.align, s.profanity, s.style.glow_opacity), (Align::Center, Profanity::Off, 0.0));
+        assert_eq!(serde_json::to_string(&Profanity::FirstLast).unwrap(), r#""first-last""#);
+    }
+
+    #[test]
+    fn align_mirror() {
+        assert_eq!(Align::Left.mirrored(), Align::Right);
+        assert_eq!(Align::Right.mirrored(), Align::Left);
+        assert_eq!(Align::Center.mirrored(), Align::Center);
     }
 
     #[test]
