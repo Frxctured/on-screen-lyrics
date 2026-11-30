@@ -174,11 +174,45 @@ function positionRows(): Node[] {
   });
   return [
     anchorPicker(), units,
+    ...alignRows(),
     sliderRow("Horizontal offset", "Distance from the edge, or from the centre on a centred anchor.", "position.offset_x", pct ? -50 : -1000, pct ? 50 : 1000, pct ? 0.5 : 1, pct ? "%" : "px"),
     sliderRow("Vertical offset", undefined, "position.offset_y", pct ? -50 : -1000, pct ? 50 : 1000, pct ? 0.5 : 1, pct ? "%" : "px"),
     sliderRow("Width", "Long lines shrink to fit.", "position.width", pct ? 10 : 300, pct ? 100 : 3000, pct ? 1 : 10, pct ? "%" : "px"),
   ];
 }
+const ALIGNS: ["left" | "center" | "right", string][] = [["left", "Left"], ["center", "Centre"], ["right", "Right"]];
+
+/** Main alignment; a duet's second voice uses the other side. The advanced options split it per group of lines. */
+function alignRows(): Node[] {
+  const same = () => { S.align_before = S.align_current = S.align_after = S.align; };
+  const rows: Node[] = [
+    segRow("Alignment", "In duets the second voice goes to the other side.", ALIGNS, () => S.align, (v) => { S.align = v; if (!S.show_advanced) same(); }),
+    switchRow("Show advanced options", "Align the lines before, the current line and the lines after separately.", () => S.show_advanced, (v) => { S.show_advanced = v; if (!v) same(); }, true),
+  ];
+  if (S.show_advanced) {
+    rows.push(
+      segRow("Lines before", undefined, ALIGNS, () => S.align_before, (v) => { S.align_before = v; }),
+      segRow("Current line", undefined, ALIGNS, () => S.align_current, (v) => { S.align_current = v; }),
+      segRow("Lines after", undefined, ALIGNS, () => S.align_after, (v) => { S.align_after = v; }),
+    );
+  }
+  return rows;
+}
+
+/** Second voice colour: empty means the normal colours, so the picker shows the current-line colour until one is set. */
+function secondVoiceRow() {
+  const st = S.style;
+  const input = h("input", { type: "color", value: st.second_voice_color || st.active_color });
+  input.setAttribute("aria-label", "Second voice");
+  const reset = h("button", { class: "reset", type: "button", title: "Use the normal colours", html: icon("arrow_reset") });
+  reset.setAttribute("aria-label", "Reset second voice colour to the normal colours");
+  reset.classList.toggle("show", st.second_voice_color !== "");
+  input.addEventListener("input", () => { st.second_voice_color = input.value.toUpperCase(); reset.classList.add("show"); touch(false); });
+  input.addEventListener("change", () => touch(true));
+  reset.onclick = () => { st.second_voice_color = ""; touch(true); render(); };
+  return row("Second voice", "Duet lines sung by the second voice.", input, reset);
+}
+
 /** Unit changes make the baseline values meaningless; use the current ones so reset buttons stay hidden. */
 function rebaseUnits() {
   BASE.position = JSON.parse(JSON.stringify(S.position));
@@ -216,7 +250,11 @@ const PAGES: Page[] = [
         sliderRow("Current line weight", undefined, "font.active_weight", 100, 900, 100),
         sliderRow("Other lines weight", undefined, "font.inactive_weight", 100, 900, 100)),
       group("Lines", sliderRow("Lines before", "Shown above the current line.", "lines_before", 0, 4, 1), sliderRow("Lines after", "Shown below the current line.", "lines_after", 0, 4, 1)),
-      group("Color", colorRow("Current line", "style.active_color"), colorRow("Other lines", "style.inactive_color")),
+      group("Color", colorRow("Current line", "style.active_color"), colorRow("Other lines", "style.inactive_color"), secondVoiceRow()),
+      group("Lyrics",
+        segRow<"word" | "line">("Highlight", "Word by word needs lyrics with word timings; others light up a whole line.", [["word", "Word by word"], ["line", "Whole line"]], () => S.highlight, (v) => { S.highlight = v; }),
+        sliderRow("Wipe softness", "Width of the soft edge as words light up. 0 is a hard edge.", "style.wipe_softness", 0, 40, 1, "px"),
+        switchRow("Show background vocals", "Small lines under the line they are sung with.", () => S.show_background, (v) => { S.show_background = v; })),
     ],
   },
   {
@@ -227,6 +265,8 @@ const PAGES: Page[] = [
       group("Shadow", colorRow("Color", "style.shadow_color"), sliderRow("Strength", undefined, "style.shadow_opacity", 0, 100, 5, "%", 100),
         sliderRow("Blur", undefined, "style.shadow_blur", 0, 20, 0.5, "px"), sliderRow("Offset", undefined, "style.shadow_offset_y", -10, 10, 0.5, "px")),
       group("Blur", sliderRow("Other lines", "Softens the lines that are not current.", "blur.line", 0, 8, 0.2, "px")),
+      group("Glow", colorRow("Color", "style.glow_color"), sliderRow("Strength", "0 turns the glow off.", "style.glow_opacity", 0, 100, 5, "%", 100),
+        sliderRow("Size", undefined, "style.glow_size", 0, 40, 1, "px")),
       group("Glass blur", ...glassRows()),
     ],
   },
@@ -234,6 +274,7 @@ const PAGES: Page[] = [
     id: "general", title: "General", icon: "settings",
     build: () => [
       group("Timing", sliderRow("Sync offset", "Positive values show each line earlier. Use it if lyrics feel late.", "sync_offset_ms", -3000, 3000, 50, "ms")),
+      group("Content", segRow<"off" | "first" | "first-last">("Profanity filter", "Masks swear words from a built-in list.", [["off", "Off"], ["first", "f***"], ["first-last", "f**k"]], () => S.profanity, (v) => { S.profanity = v; })),
       group("Startup and privacy", ...startupRows()),
       group("Reset", row("Reset all settings", "Restores the defaults and keeps your setup as completed.", resetButton())),
     ],
@@ -287,7 +328,7 @@ const WIZARD: { title: string; lead: string; build: () => Node[] }[] = [
     title: "Play a song",
     lead: "Lyrics appear for whatever Windows reports as playing.",
     build: () => [
-      h("div", { class: "info", html: `${icon("play")}<div>Start music in Spotify (desktop or web), YouTube Music, or most other players. Synced lyrics come from LRCLIB; no account is needed.</div>` }),
+      h("div", { class: "info", html: `${icon("play")}<div>Start music in Spotify (desktop or web), YouTube Music, or most other players. Synced lyrics come from Spicy Lyrics and LRCLIB; no account is needed.</div>` }),
       h("div", { class: "info", html: `${icon("checkmark_circle")}<div>The overlay is already on your screen with sample lyrics. It is the live preview for everything you change here.</div>` }),
     ],
   },

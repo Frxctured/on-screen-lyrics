@@ -1,12 +1,13 @@
 # On Screen Lyrics
 
-Line-synced lyrics for whatever is playing, drawn as a transparent, click-through overlay on top of every window on Windows. It lives in the system tray and has a settings window where the real overlay is the live preview.
+Synced lyrics for whatever is playing, drawn as a transparent, click-through overlay on top of every window on Windows. It lives in the system tray and has a settings window where the real overlay is the live preview.
 
 ## How it works
 
 - **Now playing:** Windows media controls (SMTC). Works with Spotify, browsers and most players.
 - **Lyrics:** [Spicy Lyrics](https://spicylyrics.org) when it has word-synced lyrics, then [LRCLIB](https://lrclib.net), then Spicy Lyrics' line-synced lyrics. Spicy Lyrics results are credited on the overlay.
 - **Overlay:** native Direct2D/DirectWrite window with optional glass blur of the desktop behind the text. It is hidden from screenshots and screen sharing unless "Allow being captured" is on.
+- **Look:** word-by-word highlight when the lyrics have word timings, duet lines on opposite sides, background vocals as small lines, an optional glow, left/centre/right alignment and an optional profanity filter.
 
 ## Layout
 
@@ -30,7 +31,7 @@ Run `target/release/OnScreenLyrics.exe`. The first start opens the setup wizard.
 
 ### Spicy Lyrics key (optional)
 
-Without a key the app uses LRCLIB only. To add Spicy Lyrics as a second source, use your own key (the official releases have their own, so forks don't share its limits):
+Without a key the app uses LRCLIB only, so there are no word-by-word lyrics, duet sides or background vocals. To add Spicy Lyrics, use your own key (the official releases have their own, so forks don't share its limits):
 
 1. Create an application on [developers.spicylyrics.org](https://developers.spicylyrics.org).
 2. Enable client access and add the **No origin header** allowlist entry.

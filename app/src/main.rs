@@ -99,7 +99,9 @@ fn dlog(msg: &str) {
 /// Playback position the lyrics follow, sync offset included.
 fn now_ms(ui: &Ui) -> i64 {
     if ui.preview_until.is_some() {
-        return 0;
+        // The preview's sample line is sung over 2.1 s; the rest of each 3 s loop shows it fully lit.
+        static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+        return START.elapsed().as_millis() as i64 % 3000;
     }
     SHARED.lock().unwrap().pos_ms() + ui.settings.sync_offset_ms as i64
 }
@@ -181,7 +183,13 @@ fn refresh(ui: &mut Ui) {
     let (before, after) = (ui.settings.lines_before as usize, ui.settings.lines_after as usize);
     let previewing = ui.preview_until.is_some_and(|t| t > Instant::now());
     let (mut lines, show, credit) = if previewing {
-        let sample: Vec<lrc::Line> = SAMPLE.iter().map(|t| lrc::Line { text: t.to_string(), ..Default::default() }).collect();
+        let mut sample: Vec<lrc::Line> = SAMPLE.iter().map(|t| lrc::Line { text: t.to_string(), ..Default::default() }).collect();
+        // The current line loops a word wipe (see `now_ms`) with background vocals, and the next line is a second
+        // voice, so those settings are visible while editing.
+        let words = SAMPLE[4].split_inclusive(' ').enumerate();
+        sample[4].syls = words.map(|(i, w)| lrc::Syl { start_ms: i as i64 * 300, end_ms: i as i64 * 300 + 300, text: w.to_string() }).collect();
+        sample[4].bg = vec![lrc::Syl { start_ms: 600, end_ms: 1800, text: "(ooh)".into() }];
+        sample[5].second = true;
         (lrc::window(&sample, &[4], before, after), true, None)
     } else {
         let s = SHARED.lock().unwrap();
