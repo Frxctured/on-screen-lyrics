@@ -1,6 +1,6 @@
 //! Direct2D / DirectComposition overlay renderer. Everything visual comes from `lyrics_core::Settings`.
-use crate::lrc::Shown;
-use lyrics_core::{Align, Settings, rgb};
+use crate::lrc::{Shown, Syl};
+use lyrics_core::{Align, Highlight, Settings, rgb};
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ struct LineView {
     hb: f32,
     align: Align,
     second: bool,
+    /// Word timings of the line, for the word-by-word wipe.
+    syls: Vec<Syl>,
     from: [f32; 4],
     to: [f32; 4],
     /// Both looks pre-drawn (small, big), used only while animating: scaling a bitmap is cheap on the GPU, while
@@ -88,6 +90,34 @@ fn origin_x(align: Align, w: f32) -> f32 {
     }
 }
 
+/// How much of a syllable is sung at `pos_ms`, 0..1.
+fn sung_fraction(s: &Syl, pos_ms: i64) -> f32 {
+    if pos_ms >= s.end_ms {
+        1.0
+    } else if pos_ms <= s.start_ms {
+        0.0
+    } else {
+        (pos_ms - s.start_ms) as f32 / (s.end_ms - s.start_ms) as f32
+    }
+}
+
+/// The sung part of a line in UTF-16 positions of its text: everything before the first return value is sung, and the
+/// syllable being sung is (start, length, fraction). `lead` is how many leading characters the line text trimmed.
+fn sung_range(syls: &[Syl], lead: usize, pos_ms: i64) -> (u32, Option<(u32, u32, f32)>) {
+    let mut at = -(lead as i64);
+    let mut full = 0;
+    for s in syls {
+        let len = s.text.encode_utf16().count() as i64;
+        let f = sung_fraction(s, pos_ms);
+        if f < 1.0 {
+            return (full, (f > 0.0).then_some((at.max(0) as u32, (len + at.min(0)).max(0) as u32, f)));
+        }
+        at += len;
+        full = at.max(0) as u32;
+    }
+    (full, None)
+}
+
 fn dwrite_align(a: Align) -> DWRITE_TEXT_ALIGNMENT {
     match a {
         Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -129,6 +159,17 @@ fn hex_color(hex: &str, a: f32) -> D2D1_COLOR_F {
     color(r, g, b, a)
 }
 
+/// The three offscreen text passes.
+#[derive(Clone, Copy, PartialEq)]
+enum Pass {
+    /// Other lines: blurred, other-lines opacity.
+    Inact,
+    /// Not-yet-sung part of word-synced current lines.
+    Unsung,
+    /// Lit text: current lines, the sung part of word-synced ones. Gets the shadow and the glow.
+    Act,
+}
+
 /// Resources that depend on the overlay size; rebuilt when the size changes.
 struct Res {
     swap: IDXGISwapChain1,
@@ -137,11 +178,14 @@ struct Res {
     glass_done: ID2D1Bitmap1,
     act: ID2D1Bitmap1,
     inact: ID2D1Bitmap1,
+    /// The not-yet-sung part of word-synced current lines, drawn under `act` without its shadow and glow.
+    unsung: ID2D1Bitmap1,
     blur_in: ID2D1Effect,
     blur_out: ID2D1Effect,
     blur_inact: ID2D1Effect,
     shadow_inact: ID2D1Effect,
     shadow_act: ID2D1Effect,
+    glow: ID2D1Effect,
     mask: ID2D1RadialGradientBrush,
 }
 
@@ -181,6 +225,11 @@ pub struct Gfx {
     relayout: bool,
     anim_at: Instant,
     animating: bool,
+    /// Playback position for the word-by-word wipe, and the one the wipe was last drawn at.
+    pos_ms: i64,
+    drawn_pos: i64,
+    /// Opacity ramp across the soft edge of the wipe.
+    wipe: ID2D1LinearGradientBrush,
 }
 
 unsafe fn bitmap_props(target: bool) -> D2D1_BITMAP_PROPERTIES1 {
@@ -310,10 +359,17 @@ impl Gfx {
             let fmt_small = Self::format(&dw, s, false)?;
             let fmt_credit = Self::credit_format(&dw, s)?;
             let r = Self::build_res(&dev, &factory, &ctx, &visual, &dcomp, w, h)?;
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: color(0.0, 0.0, 0.0, 1.0) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: color(0.0, 0.0, 0.0, 0.0) },
+            ];
+            let coll = ctx.CreateGradientStopCollection(&stops, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SRGB, D2D1_BUFFER_PRECISION_8BPC_UNORM, D2D1_EXTEND_MODE_CLAMP, D2D1_COLOR_INTERPOLATION_MODE_PREMULTIPLIED)?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: 0.0 }, endPoint: Vector2 { X: 1.0, Y: 0.0 } };
+            let wipe = ctx.CreateLinearGradientBrush(&props, None, &coll)?;
             let mut g = Gfx {
                 dev, dxgi, factory, ctx, d2d, _dcomp: dcomp, _dtarget: dtarget, visual, dw, stroke, fill, line, fmt_big, fmt_small,
                 fmt_credit, r, s: s.clone(), w, h, have_glass: false, glass_dirty: true, text_dirty: true, lines: Vec::new(), views: BTreeMap::new(), credit: None, credit_view: None, pending: false,
-                relayout: true, anim_at: Instant::now(), animating: false,
+                relayout: true, anim_at: Instant::now(), animating: false, pos_ms: 0, drawn_pos: 0, wipe,
             };
             g.apply_params()?;
             Ok(g)
@@ -371,6 +427,7 @@ impl Gfx {
             let glass_done = ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
             let act = ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
             let inact = ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
+            let unsung = ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
             let blur_in = effect(ctx, &CLSID_D2D1GaussianBlur, &glass)?;
             let blur_out = effect(ctx, &CLSID_D2D1GaussianBlur, &glass)?;
             for b in [&blur_in, &blur_out] {
@@ -380,8 +437,9 @@ impl Gfx {
             let shadow_inact = ctx.CreateEffect(&CLSID_D2D1Shadow)?;
             shadow_inact.SetInput(0, &blur_inact.GetOutput()?, true);
             let shadow_act = effect(ctx, &CLSID_D2D1Shadow, &act)?;
+            let glow = effect(ctx, &CLSID_D2D1Shadow, &act)?;
             let mask = Self::make_mask(ctx, w, h, 0.65)?;
-            Ok(Res { swap, glass, glass_done, act, inact, blur_in, blur_out, blur_inact, shadow_inact, shadow_act, mask })
+            Ok(Res { swap, glass, glass_done, act, inact, unsung, blur_in, blur_out, blur_inact, shadow_inact, shadow_act, glow, mask })
         }
     }
 
@@ -421,6 +479,9 @@ impl Gfx {
                 e.SetValue(0, D2D1_PROPERTY_TYPE_UNKNOWN, &std(s.style.shadow_blur))?;
                 e.SetValue(1, D2D1_PROPERTY_TYPE_UNKNOWN, &f32b(&[sr, sg, sb, s.style.shadow_opacity]))?;
             }
+            let (gr, gg, gb) = rgb(&s.style.glow_color);
+            r.glow.SetValue(0, D2D1_PROPERTY_TYPE_UNKNOWN, &std(s.style.glow_size))?;
+            r.glow.SetValue(1, D2D1_PROPERTY_TYPE_UNKNOWN, &f32b(&[gr, gg, gb, s.style.glow_opacity]))?;
             self.r.mask = Self::make_mask(&self.ctx, self.w, self.h, s.blur.glass_feather)?;
             self.fmt_big = Self::format(&self.dw, &self.s, true)?;
             self.fmt_small = Self::format(&self.dw, &self.s, false)?;
@@ -457,9 +518,25 @@ impl Gfx {
         self.pending = true;
     }
 
-    /// True while lines are moving; the caller then renders about every frame.
+    /// True while lines are moving or a word-synced line is being sung; the caller then renders about every frame.
     pub fn animating(&self) -> bool {
-        self.animating
+        self.animating || self.views.values().any(|v| self.wipes(v) && v.syls.last().is_some_and(|s| self.pos_ms < s.end_ms))
+    }
+
+    /// Sets the playback position for the wipe. True when the wipe on screen is now out of date (a seek, or a line
+    /// starting while nothing else moves), so the caller should render.
+    pub fn set_pos(&mut self, pos_ms: i64) -> bool {
+        self.pos_ms = pos_ms;
+        self.wipe_changed()
+    }
+
+    fn wipe_changed(&self) -> bool {
+        self.views.values().any(|v| self.wipes(v) && sung_range(&v.syls, 0, self.pos_ms) != sung_range(&v.syls, 0, self.drawn_pos))
+    }
+
+    /// A current word-synced line, drawn with the word-by-word wipe.
+    fn wipes(&self, v: &LineView) -> bool {
+        self.s.highlight == Highlight::Word && !v.syls.is_empty() && v.to[1] > 0.5
     }
 
     fn progress(&self) -> f32 {
@@ -516,9 +593,10 @@ impl Gfx {
                         for l in [&small, &big] {
                             l.SetTextAlignment(dwrite_align(align))?;
                         }
-                        LineView { text: text.clone(), small, big, hs, hb, align, second: line.second, from: [f32::NAN; 4], to: [0.0; 4], bmp: None }
+                        LineView { text: text.clone(), small, big, hs, hb, align, second: line.second, syls: Vec::new(), from: [f32::NAN; 4], to: [0.0; 4], bmp: None }
                     }
                 };
+                v.syls = line.syls.clone();
                 if v.align != align {
                     // Slide from the old side: the offset that keeps the text where it is under the new alignment.
                     let mut m = DWRITE_TEXT_METRICS::default();
@@ -672,6 +750,99 @@ impl Gfx {
         Ok(())
     }
 
+    /// Draws a pre-drawn line look with the line's transform, optionally clipped (in line coordinates).
+    unsafe fn draw_bmp(&self, b: &ID2D1Bitmap1, m: Matrix3x2, alpha: f32, clip: Option<D2D_RECT_F>) {
+        unsafe {
+            let mg = self.margin();
+            let sz = b.GetSize();
+            self.ctx.SetTransform(&m);
+            if let Some(c) = &clip {
+                self.ctx.PushAxisAlignedClip(c, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            let dest = D2D_RECT_F { left: SIDE - mg, top: -mg, right: SIDE - mg + sz.width, bottom: -mg + sz.height };
+            self.ctx.DrawBitmap(b, Some(&dest), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            if clip.is_some() {
+                self.ctx.PopAxisAlignedClip();
+            }
+            self.ctx.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
+    /// Draws the sung part of a word-synced current line: rows before the syllable being sung in full, its row up
+    /// to the sung point with a soft edge `wipe_softness` px wide.
+    unsafe fn draw_sung(&self, v: &LineView, b: &ID2D1Bitmap1, m: Matrix3x2, alpha: f32) -> Result<()> {
+        unsafe {
+            let layout = &v.big;
+            let cat: String = v.syls.iter().map(|s| s.text.as_str()).collect();
+            let lead = cat.encode_utf16().count() - cat.trim_start().encode_utf16().count();
+            let (full, partial) = sung_range(&v.syls, lead, self.pos_ms);
+            let total = v.text.encode_utf16().count() as u32;
+            // The sung point as (text position, x in layout coordinates).
+            let edge = match partial {
+                Some((start, len, f)) => {
+                    let mut hits = [DWRITE_HIT_TEST_METRICS::default(); 8];
+                    let mut n = 0;
+                    layout.HitTestTextRange(start, len.max(1), 0.0, 0.0, Some(&mut hits), &mut n)?;
+                    let hits = &hits[..(n as usize).min(8)];
+                    let mut left = f * hits.iter().map(|h| h.width).sum::<f32>();
+                    let mut at = None;
+                    for h in hits {
+                        if left <= h.width {
+                            at = Some((h.textPosition, h.left + left));
+                            break;
+                        }
+                        left -= h.width;
+                    }
+                    at.or(hits.last().map(|h| (h.textPosition, h.left + h.width)))
+                }
+                None if full < total => {
+                    let (mut x, mut y, mut hm) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+                    layout.HitTestTextPosition(full, false, &mut x, &mut y, &mut hm)?;
+                    Some((full, x))
+                }
+                None => None,
+            };
+            let Some((pos, x)) = edge else {
+                self.draw_bmp(b, m, alpha, None);
+                return Ok(());
+            };
+            let mut n = 0;
+            let _ = layout.GetLineMetrics(None, &mut n); // asks for the row count
+            let mut rows = vec![DWRITE_LINE_METRICS::default(); n as usize];
+            layout.GetLineMetrics(Some(&mut rows), &mut n)?;
+            let mg = self.margin();
+            let bx = line_x(v.align, self.w as f32, layout.GetMaxWidth());
+            let soft = self.s.style.wipe_softness;
+            let (mut start, mut top) = (0u32, 0.0f32);
+            for (i, r) in rows.iter().enumerate() {
+                let band_top = if i == 0 { top - mg } else { top };
+                let band_bottom = if i + 1 == rows.len() { top + r.height + mg } else { top + r.height };
+                let on_edge_row = pos < start + r.length || i + 1 == rows.len();
+                let right = if on_edge_row { bx + x + soft / 2.0 } else { f32::MAX / 4.0 };
+                let clip = D2D_RECT_F { left: -f32::MAX / 4.0, top: band_top, right, bottom: band_bottom };
+                if on_edge_row && soft >= 0.5 {
+                    // Fade the sung text out across the soft edge (gradient in line coordinates).
+                    self.wipe.SetStartPoint(Vector2 { X: bx + x - soft / 2.0, Y: 0.0 });
+                    self.wipe.SetEndPoint(Vector2 { X: bx + x + soft / 2.0, Y: 0.0 });
+                    self.ctx.SetTransform(&m);
+                    self.ctx.PushLayer(&layer_params(self.w as f32, self.h as f32, 1.0, Some(self.wipe.cast::<ID2D1Brush>()?)), None);
+                    self.draw_bmp(b, m, alpha, Some(clip));
+                    self.ctx.SetTransform(&m);
+                    self.ctx.PopLayer();
+                    self.ctx.SetTransform(&Matrix3x2::identity());
+                } else {
+                    self.draw_bmp(b, m, alpha, Some(clip));
+                }
+                if on_edge_row {
+                    break;
+                }
+                start += r.length;
+                top += r.height;
+            }
+        }
+        Ok(())
+    }
+
     pub unsafe fn render(&mut self) -> Result<()> {
         unsafe {
             if std::mem::take(&mut self.pending) {
@@ -694,59 +865,79 @@ impl Gfx {
                 top = top.min(cy);
                 bottom = bottom.max(cy + ch);
             }
-            if self.text_dirty || self.animating {
+            let redraw_inact = self.text_dirty || self.animating;
+            let redraw_act = redraw_inact || self.wipe_changed();
+            if redraw_act {
                 self.text_dirty = false;
-                // Mid-animation frames draw pre-drawn bitmaps; the last frame draws sharp text again.
+                // Mid-animation frames draw pre-drawn bitmaps; the last frame draws sharp text again. Lines being sung
+                // word by word always use their pre-drawn current look, so the per-frame wipe stays cheap.
                 let use_bmp = self.animating && p < 1.0;
-                if use_bmp {
-                    let missing: Vec<usize> = self.views.iter().filter(|(_, v)| v.bmp.is_none()).map(|(k, _)| *k).collect();
-                    for k in missing {
-                        let b = self.line_bitmaps(&self.views[&k])?;
-                        self.views.get_mut(&k).unwrap().bmp = Some(b);
-                    }
+                let missing: Vec<usize> = self.views.iter().filter(|(_, v)| v.bmp.is_none() && (use_bmp || self.wipes(v))).map(|(k, _)| *k).collect();
+                for k in missing {
+                    let b = self.line_bitmaps(&self.views[&k])?;
+                    self.views.get_mut(&k).unwrap().bmp = Some(b);
                 }
-                let mg = self.margin();
-                let passes = [(&self.r.inact, false, st.outline_inactive), (&self.r.act, true, st.outline_active)];
+                // The unsung part is drawn inside the current-line layer, so this ratio gives it the other-lines opacity.
+                let unsung_alpha = if st.active_opacity > 0.0 { (st.inactive_opacity / st.active_opacity).min(1.0) } else { 0.0 };
+                let passes = [(&self.r.inact, Pass::Inact, st.outline_inactive), (&self.r.unsung, Pass::Unsung, st.outline_active), (&self.r.act, Pass::Act, st.outline_active)];
                 let outline_color = hex_color(&st.outline_color, 0.9);
-                for (target, act_pass, outline) in passes {
+                for (target, pass, outline) in passes {
+                    if pass == Pass::Inact && !redraw_inact {
+                        continue; // only the wipe moved
+                    }
                     ctx.SetTarget(target);
                     ctx.BeginDraw();
                     ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
                     for v in self.views.values() {
                         let c = ease(v, p);
+                        let wipe = self.wipes(v);
                         // A line is drawn in both looks, weighted by how current it is, so it grows and lights up.
-                        let alpha = c[2] * if act_pass { c[1] } else { 1.0 - c[1] };
+                        let weight = match pass {
+                            Pass::Inact => 1.0 - c[1],
+                            Pass::Unsung if wipe => c[1] * unsung_alpha,
+                            Pass::Unsung => 0.0,
+                            Pass::Act => c[1],
+                        };
+                        let alpha = c[2] * weight;
                         if alpha < 0.004 {
                             continue;
                         }
+                        let act_look = pass != Pass::Inact;
                         let size = lerp(small_size, big_size, c[1]);
-                        let (layout, scale) = if act_pass { (&v.big, size / big_size) } else { (&v.small, size / small_size) };
+                        let (layout, scale) = if act_look { (&v.big, size / big_size) } else { (&v.small, size / small_size) };
                         // Scale around the line's aligned edge, then move to its x offset and y.
-                        let m = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: origin_x(v.align, w) * (1.0 - scale) + c[3], M32: c[0] };
-                        match (&v.bmp, use_bmp) {
+                        let mut m = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: origin_x(v.align, w) * (1.0 - scale) + c[3], M32: c[0] };
+                        match (&v.bmp, use_bmp || (wipe && act_look)) {
                             (Some(b), true) => {
-                                let b = &b[act_pass as usize];
-                                let sz = b.GetSize();
-                                ctx.SetTransform(&m);
-                                let dest = D2D_RECT_F { left: SIDE - mg, top: -mg, right: SIDE - mg + sz.width, bottom: -mg + sz.height };
-                                ctx.DrawBitmap(b, Some(&dest), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                                ctx.SetTransform(&Matrix3x2::identity());
+                                if !self.animating {
+                                    // Whole pixels keep a resting pre-drawn line as sharp as text.
+                                    m.M31 = m.M31.round();
+                                    m.M32 = m.M32.round();
+                                }
+                                let b = &b[act_look as usize];
+                                if wipe && pass == Pass::Act {
+                                    self.draw_sung(v, b, m, alpha)?;
+                                } else {
+                                    self.draw_bmp(b, m, alpha, None);
+                                }
                             }
-                            _ => self.draw_layout(layout, m, alpha, outline, self.fill_for(v.second, act_pass), outline_color, v.align)?,
+                            _ => self.draw_layout(layout, m, alpha, outline, self.fill_for(v.second, act_look), outline_color, v.align)?,
                         }
                     }
-                    // The credit is drawn in the active pass so the line blur never makes it unreadable.
-                    if let (true, Some((layout, _, _)), Some((cy, _))) = (act_pass, &self.credit_view, credit_y) {
+                    // The credit goes with the unsung text: no line blur to make it unreadable, and no glow.
+                    if let (Pass::Unsung, Some((layout, _, _)), Some((cy, _))) = (pass, &self.credit_view, credit_y) {
                         let fill = hex_color(&st.inactive_color, 0.75);
                         self.draw_layout(layout, Matrix3x2::translation(0.0, cy), 1.0, st.outline_inactive.min(1.0), fill, outline_color, Align::Center)?;
                     }
                     ctx.EndDraw(None, None)?;
                 }
+                self.drawn_pos = self.pos_ms;
                 if self.animating && p >= 1.0 {
                     self.animating = false;
                     let lines = &self.lines;
                     self.views.retain(|k, _| lines.iter().any(|l| l.idx == *k));
-                    self.views.values_mut().for_each(|v| v.bmp = None);
+                    let keep: Vec<bool> = self.views.values().map(|v| self.wipes(v)).collect();
+                    self.views.values_mut().zip(keep).filter(|(_, k)| !k).for_each(|(v, _)| v.bmp = None);
                     self.glass_dirty = true; // settle the glass on the final positions
                 }
             }
@@ -794,6 +985,10 @@ impl Gfx {
             ctx.PopLayer();
             ctx.PushLayer(&layer(st.active_opacity, None), None);
             ctx.DrawImage(&self.r.shadow_act.GetOutput()?, Some(&off), None, lin, over);
+            ctx.DrawImage(&self.r.unsung, None, None, lin, over);
+            if st.glow_opacity > 0.0 {
+                ctx.DrawImage(&self.r.glow.GetOutput()?, None, None, lin, over);
+            }
             ctx.DrawImage(&self.r.act, None, None, lin, over);
             ctx.PopLayer();
             ctx.EndDraw(None, None)?;
@@ -821,6 +1016,17 @@ mod tests {
         assert_eq!(line_align(&s, Group::After, false), Align::Left);
         assert_eq!(line_align(&s, Group::After, true), Align::Right);
         assert_eq!(line_align(&s, Group::Before, false), Align::Center);
+    }
+
+    #[test]
+    fn sung_fraction_edges() {
+        let s = crate::lrc::Syl { start_ms: 1000, end_ms: 2000, text: "a".into() };
+        assert_eq!(sung_fraction(&s, 999), 0.0);
+        assert_eq!(sung_fraction(&s, 1500), 0.5);
+        assert_eq!(sung_fraction(&s, 2000), 1.0);
+        let z = crate::lrc::Syl { start_ms: 1000, end_ms: 1000, text: "a".into() };
+        assert_eq!(sung_fraction(&z, 1000), 1.0);
+        assert_eq!(sung_fraction(&z, 999), 0.0);
     }
 
     #[test]

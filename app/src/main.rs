@@ -96,7 +96,16 @@ fn dlog(msg: &str) {
     }
 }
 
+/// Playback position the lyrics follow, sync offset included.
+fn now_ms(ui: &Ui) -> i64 {
+    if ui.preview_until.is_some() {
+        return 0;
+    }
+    SHARED.lock().unwrap().pos_ms() + ui.settings.sync_offset_ms as i64
+}
+
 fn draw(ui: &mut Ui) {
+    ui.gfx.set_pos(now_ms(ui));
     if let Err(e) = unsafe { ui.gfx.render() } {
         log(&format!("render error: {e:?}"));
     }
@@ -211,6 +220,8 @@ fn refresh(ui: &mut Ui) {
         ui.lines = lines.clone();
         ui.gfx.set_lines(lines);
         draw(ui);
+    } else if show && ui.gfx.set_pos(now_ms(ui)) {
+        draw(ui); // a word wipe is out of date, e.g. after a seek within the line
     }
 }
 
