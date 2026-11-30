@@ -1,6 +1,6 @@
 //! Direct2D / DirectComposition overlay renderer. Everything visual comes from `lyrics_core::Settings`.
 use crate::lrc::{Shown, Syl};
-use lyrics_core::{Align, Highlight, Settings, rgb};
+use lyrics_core::{Align, BG_SCALE, Highlight, Settings, rgb};
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
@@ -24,6 +24,10 @@ const MAX_ROWS: u32 = 2;
 const GAP: f32 = 4.0;
 const SIDE: f32 = 12.0;
 const ANIM: Duration = Duration::from_millis(350);
+/// Space between a line and its background vocals.
+const BG_GAP: f32 = 2.0;
+/// Background vocals are dimmer than the line they belong to while sung.
+const BG_LIT: f32 = 0.7;
 
 /// One lyric line on screen. `from`/`to` hold (y, activeness 0..1, alpha, x offset); the drawn value eases between
 /// them. The x offset slides a line that changed alignment from its old side to its new one.
@@ -38,11 +42,35 @@ struct LineView {
     second: bool,
     /// Word timings of the line, for the word-by-word wipe.
     syls: Vec<Syl>,
+    /// Background vocals drawn small under the line.
+    bg: Option<BgView>,
     from: [f32; 4],
     to: [f32; 4],
     /// Both looks pre-drawn (small, big), used only while animating: scaling a bitmap is cheap on the GPU, while
     /// scaled text is re-rasterised on the CPU every frame. Dropped when the animation ends.
     bmp: Option<[ID2D1Bitmap1; 2]>,
+}
+
+/// Background vocals of a line: one small look, wiped like the line when it has word timings.
+struct BgView {
+    text: String,
+    layout: IDWriteTextLayout,
+    h: f32,
+    syls: Vec<Syl>,
+    /// Pre-drawn lit look, like `LineView::bmp`.
+    bmp: Option<ID2D1Bitmap1>,
+}
+
+impl LineView {
+    /// Height the background part adds under the line.
+    fn bg_extra(&self) -> f32 {
+        self.bg.as_ref().map_or(0.0, |b| b.h + if self.text.is_empty() { 0.0 } else { BG_GAP })
+    }
+
+    /// When the last syllable of the line or its background vocals ends.
+    fn end_ms(&self) -> Option<i64> {
+        self.syls.iter().chain(self.bg.iter().flat_map(|b| &b.syls)).map(|s| s.end_ms).max()
+    }
 }
 
 fn lerp(a: f32, b: f32, p: f32) -> f32 {
@@ -205,6 +233,7 @@ pub struct Gfx {
     fmt_big: IDWriteTextFormat,
     fmt_small: IDWriteTextFormat,
     fmt_credit: IDWriteTextFormat,
+    fmt_bg: IDWriteTextFormat,
     r: Res,
     s: Settings,
     w: u32,
@@ -358,6 +387,7 @@ impl Gfx {
             let fmt_big = Self::format(&dw, s, true)?;
             let fmt_small = Self::format(&dw, s, false)?;
             let fmt_credit = Self::credit_format(&dw, s)?;
+            let fmt_bg = Self::bg_format(&dw, s)?;
             let r = Self::build_res(&dev, &factory, &ctx, &visual, &dcomp, w, h)?;
             let stops = [
                 D2D1_GRADIENT_STOP { position: 0.0, color: color(0.0, 0.0, 0.0, 1.0) },
@@ -368,7 +398,7 @@ impl Gfx {
             let wipe = ctx.CreateLinearGradientBrush(&props, None, &coll)?;
             let mut g = Gfx {
                 dev, dxgi, factory, ctx, d2d, _dcomp: dcomp, _dtarget: dtarget, visual, dw, stroke, fill, line, fmt_big, fmt_small,
-                fmt_credit, r, s: s.clone(), w, h, have_glass: false, glass_dirty: true, text_dirty: true, lines: Vec::new(), views: BTreeMap::new(), credit: None, credit_view: None, pending: false,
+                fmt_credit, fmt_bg, r, s: s.clone(), w, h, have_glass: false, glass_dirty: true, text_dirty: true, lines: Vec::new(), views: BTreeMap::new(), credit: None, credit_view: None, pending: false,
                 relayout: true, anim_at: Instant::now(), animating: false, pos_ms: 0, drawn_pos: 0, wipe,
             };
             g.apply_params()?;
@@ -392,6 +422,16 @@ impl Gfx {
             let family: Vec<u16> = s.font.family.encode_utf16().chain(std::iter::once(0)).collect();
             let fmt = dw.CreateTextFormat(PCWSTR(family.as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, CREDIT_SIZE, w!("en-us"))?;
             fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            Ok(fmt)
+        }
+    }
+
+    unsafe fn bg_format(dw: &IDWriteFactory, s: &Settings) -> Result<IDWriteTextFormat> {
+        unsafe {
+            let family: Vec<u16> = s.font.family.encode_utf16().chain(std::iter::once(0)).collect();
+            let size = s.font.inactive_size * BG_SCALE;
+            let fmt = dw.CreateTextFormat(PCWSTR(family.as_ptr()), None, DWRITE_FONT_WEIGHT(s.font.inactive_weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             Ok(fmt)
         }
@@ -486,6 +526,7 @@ impl Gfx {
             self.fmt_big = Self::format(&self.dw, &self.s, true)?;
             self.fmt_small = Self::format(&self.dw, &self.s, false)?;
             self.fmt_credit = Self::credit_format(&self.dw, &self.s)?;
+            self.fmt_bg = Self::bg_format(&self.dw, &self.s)?;
             self.text_dirty = true;
             self.glass_dirty = true;
             self.relayout = true;
@@ -520,7 +561,7 @@ impl Gfx {
 
     /// True while lines are moving or a word-synced line is being sung; the caller then renders about every frame.
     pub fn animating(&self) -> bool {
-        self.animating || self.views.values().any(|v| self.wipes(v) && v.syls.last().is_some_and(|s| self.pos_ms < s.end_ms))
+        self.animating || self.views.values().any(|v| self.wipes(v) && v.end_ms().is_some_and(|e| self.pos_ms < e))
     }
 
     /// Sets the playback position for the wipe. True when the wipe on screen is now out of date (a seek, or a line
@@ -531,12 +572,13 @@ impl Gfx {
     }
 
     fn wipe_changed(&self) -> bool {
-        self.views.values().any(|v| self.wipes(v) && sung_range(&v.syls, 0, self.pos_ms) != sung_range(&v.syls, 0, self.drawn_pos))
+        let changed = |syls: &[Syl]| sung_range(syls, 0, self.pos_ms) != sung_range(syls, 0, self.drawn_pos);
+        self.views.values().any(|v| self.wipes(v) && (changed(&v.syls) || v.bg.as_ref().is_some_and(|b| changed(&b.syls))))
     }
 
     /// A current word-synced line, drawn with the word-by-word wipe.
     fn wipes(&self, v: &LineView) -> bool {
-        self.s.highlight == Highlight::Word && !v.syls.is_empty() && v.to[1] > 0.5
+        self.s.highlight == Highlight::Word && v.end_ms().is_some() && v.to[1] > 0.5
     }
 
     fn progress(&self) -> f32 {
@@ -593,26 +635,42 @@ impl Gfx {
                         for l in [&small, &big] {
                             l.SetTextAlignment(dwrite_align(align))?;
                         }
-                        LineView { text: text.clone(), small, big, hs, hb, align, second: line.second, syls: Vec::new(), from: [f32::NAN; 4], to: [0.0; 4], bmp: None }
+                        // A line with only background vocals takes no room of its own.
+                        let (hs, hb) = if text.is_empty() { (0.0, 0.0) } else { (hs, hb) };
+                        LineView { text: text.clone(), small, big, hs, hb, align, second: line.second, syls: Vec::new(), bg: None, from: [f32::NAN; 4], to: [0.0; 4], bmp: None }
                     }
                 };
                 v.syls = line.syls.clone();
+                let bg_text = if self.s.show_background { line.bg_text() } else { String::new() };
+                if bg_text.is_empty() {
+                    v.bg = None;
+                } else if v.bg.as_ref().is_none_or(|b| b.text != bg_text) {
+                    let (layout, h) = self.layout(&bg_text, &self.fmt_bg, self.s.font.inactive_size * BG_SCALE, 1.0)?;
+                    layout.SetTextAlignment(dwrite_align(v.align))?;
+                    v.bg = Some(BgView { text: bg_text, layout, h, syls: Vec::new(), bmp: None });
+                }
+                if let Some(b) = &mut v.bg {
+                    b.syls = line.bg.clone();
+                }
                 if v.align != align {
                     // Slide from the old side: the offset that keeps the text where it is under the new alignment.
                     let mut m = DWRITE_TEXT_METRICS::default();
                     (if *active { &v.big } else { &v.small }).GetMetrics(&mut m)?;
                     v.from[3] += line_x(v.align, w, m.width) - line_x(align, w, m.width);
-                    for l in [&v.small, &v.big] {
+                    for l in [&v.small, &v.big].into_iter().chain(v.bg.as_ref().map(|b| &b.layout)) {
                         l.SetTextAlignment(dwrite_align(align))?;
                     }
                     v.align = align;
                     v.bmp = None;
+                    if let Some(b) = &mut v.bg {
+                        b.bmp = None;
+                    }
                 }
                 if i > 0 {
                     y += GAP;
                 }
                 tops.push(y);
-                y += if *active { v.hb } else { v.hs };
+                y += if *active { v.hb } else { v.hs } + v.bg_extra();
                 views.insert(*idx, v);
             }
             let credit = match &self.credit {
@@ -686,23 +744,29 @@ impl Gfx {
     unsafe fn line_bitmaps(&self, v: &LineView) -> Result<[ID2D1Bitmap1; 2]> {
         unsafe {
             let st = &self.s.style;
-            let mg = self.margin();
-            let bw = (self.w as f32 - 2.0 * SIDE).max(50.0) + 2.0 * mg;
-            let outline_color = hex_color(&st.outline_color, 0.9);
             let looks = [(&v.small, v.hs, st.outline_inactive, self.fill_for(v.second, false)), (&v.big, v.hb, st.outline_active, self.fill_for(v.second, true))];
             let mut out = Vec::new();
             for (layout, lh, outline, fill) in looks {
-                let size = D2D_SIZE_U { width: bw.ceil() as u32, height: (lh + 2.0 * mg).ceil() as u32 };
-                let b = self.ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
-                self.ctx.SetTarget(&b);
-                self.ctx.BeginDraw();
-                self.ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-                self.draw_layout(layout, Matrix3x2::translation(mg - SIDE, mg), 1.0, outline, fill, outline_color, v.align)?;
-                self.ctx.EndDraw(None, None)?;
-                out.push(b);
+                out.push(self.look_bitmap(layout, lh, outline, fill, v.align)?);
             }
-            self.ctx.SetTarget(None);
             Ok([out.remove(0), out.remove(0)])
+        }
+    }
+
+    /// Pre-draws one look of a layout into a bitmap covering the window width. Call outside BeginDraw.
+    unsafe fn look_bitmap(&self, layout: &IDWriteTextLayout, lh: f32, outline: f32, fill: D2D1_COLOR_F, align: Align) -> Result<ID2D1Bitmap1> {
+        unsafe {
+            let mg = self.margin();
+            let bw = (self.w as f32 - 2.0 * SIDE).max(50.0) + 2.0 * mg;
+            let size = D2D_SIZE_U { width: bw.ceil() as u32, height: (lh + 2.0 * mg).ceil() as u32 };
+            let b = self.ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
+            self.ctx.SetTarget(&b);
+            self.ctx.BeginDraw();
+            self.ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+            self.draw_layout(layout, Matrix3x2::translation(mg - SIDE, mg), 1.0, outline, fill, hex_color(&self.s.style.outline_color, 0.9), align)?;
+            self.ctx.EndDraw(None, None)?;
+            self.ctx.SetTarget(None);
+            Ok(b)
         }
     }
 
@@ -770,13 +834,12 @@ impl Gfx {
 
     /// Draws the sung part of a word-synced current line: rows before the syllable being sung in full, its row up
     /// to the sung point with a soft edge `wipe_softness` px wide.
-    unsafe fn draw_sung(&self, v: &LineView, b: &ID2D1Bitmap1, m: Matrix3x2, alpha: f32) -> Result<()> {
+    unsafe fn draw_sung(&self, layout: &IDWriteTextLayout, syls: &[Syl], align: Align, b: &ID2D1Bitmap1, m: Matrix3x2, alpha: f32) -> Result<()> {
         unsafe {
-            let layout = &v.big;
-            let cat: String = v.syls.iter().map(|s| s.text.as_str()).collect();
+            let cat: String = syls.iter().map(|s| s.text.as_str()).collect();
             let lead = cat.encode_utf16().count() - cat.trim_start().encode_utf16().count();
-            let (full, partial) = sung_range(&v.syls, lead, self.pos_ms);
-            let total = v.text.encode_utf16().count() as u32;
+            let (full, partial) = sung_range(syls, lead, self.pos_ms);
+            let total = cat.trim().encode_utf16().count() as u32;
             // The sung point as (text position, x in layout coordinates).
             let edge = match partial {
                 Some((start, len, f)) => {
@@ -811,7 +874,7 @@ impl Gfx {
             let mut rows = vec![DWRITE_LINE_METRICS::default(); n as usize];
             layout.GetLineMetrics(Some(&mut rows), &mut n)?;
             let mg = self.margin();
-            let bx = line_x(v.align, self.w as f32, layout.GetMaxWidth());
+            let bx = line_x(align, self.w as f32, layout.GetMaxWidth());
             let soft = self.s.style.wipe_softness;
             let (mut start, mut top) = (0u32, 0.0f32);
             for (i, r) in rows.iter().enumerate() {
@@ -843,6 +906,45 @@ impl Gfx {
         Ok(())
     }
 
+    /// Draws a line's background vocals in one pass: under the line, other-lines look when it is not current, lit and
+    /// dimmer (`BG_LIT`) when it is, wiped like the line when they have word timings.
+    unsafe fn draw_bg(&self, v: &LineView, c: [f32; 4], pass: Pass, wipe: bool, unsung_alpha: f32, outline: f32) -> Result<()> {
+        unsafe {
+            let Some(bg) = &v.bg else { return Ok(()) };
+            let wipe = wipe && !bg.syls.is_empty();
+            let weight = match pass {
+                Pass::Inact => 1.0 - c[1],
+                Pass::Unsung if wipe => c[1] * unsung_alpha,
+                Pass::Unsung => 0.0,
+                Pass::Act => c[1] * BG_LIT,
+            };
+            let alpha = c[2] * weight;
+            if alpha < 0.004 {
+                return Ok(());
+            }
+            let gap = if v.text.is_empty() { 0.0 } else { BG_GAP };
+            let mut m = Matrix3x2::translation(c[3], c[0] + lerp(v.hs, v.hb, c[1]) + gap);
+            match (&bg.bmp, wipe && pass != Pass::Inact) {
+                (Some(b), true) => {
+                    if !self.animating {
+                        m.M31 = m.M31.round();
+                        m.M32 = m.M32.round();
+                    }
+                    if pass == Pass::Act {
+                        self.draw_sung(&bg.layout, &bg.syls, v.align, b, m, alpha)?;
+                    } else {
+                        self.draw_bmp(b, m, alpha, None);
+                    }
+                }
+                _ => {
+                    let outline_color = hex_color(&self.s.style.outline_color, 0.9);
+                    self.draw_layout(&bg.layout, m, alpha, outline, self.fill_for(v.second, pass != Pass::Inact), outline_color, v.align)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub unsafe fn render(&mut self) -> Result<()> {
         unsafe {
             if std::mem::take(&mut self.pending) {
@@ -858,7 +960,7 @@ impl Gfx {
             for v in self.views.values().filter(|v| v.to[2] > 0.0) {
                 let c = ease(v, p);
                 top = top.min(c[0]);
-                bottom = bottom.max(c[0] + lerp(v.hs, v.hb, c[1]));
+                bottom = bottom.max(c[0] + lerp(v.hs, v.hb, c[1]) + v.bg_extra());
             }
             let credit_y = self.credit_view.as_ref().map(|(_, ch, y)| (lerp(y[0], y[1], p), *ch));
             if let Some((cy, ch)) = credit_y {
@@ -877,6 +979,13 @@ impl Gfx {
                     let b = self.line_bitmaps(&self.views[&k])?;
                     self.views.get_mut(&k).unwrap().bmp = Some(b);
                 }
+                let bg_missing: Vec<usize> = self.views.iter().filter(|(_, v)| v.bg.as_ref().is_some_and(|b| b.bmp.is_none()) && self.wipes(v)).map(|(k, _)| *k).collect();
+                for k in bg_missing {
+                    let v = &self.views[&k];
+                    let bg = v.bg.as_ref().unwrap();
+                    let b = self.look_bitmap(&bg.layout, bg.h, st.outline_active, self.fill_for(v.second, true), v.align)?;
+                    self.views.get_mut(&k).unwrap().bg.as_mut().unwrap().bmp = Some(b);
+                }
                 // The unsung part is drawn inside the current-line layer, so this ratio gives it the other-lines opacity.
                 let unsung_alpha = if st.active_opacity > 0.0 { (st.inactive_opacity / st.active_opacity).min(1.0) } else { 0.0 };
                 let passes = [(&self.r.inact, Pass::Inact, st.outline_inactive), (&self.r.unsung, Pass::Unsung, st.outline_active), (&self.r.act, Pass::Act, st.outline_active)];
@@ -891,6 +1000,8 @@ impl Gfx {
                     for v in self.views.values() {
                         let c = ease(v, p);
                         let wipe = self.wipes(v);
+                        self.draw_bg(v, c, pass, wipe, unsung_alpha, outline)?;
+                        let wipe = wipe && !v.syls.is_empty();
                         // A line is drawn in both looks, weighted by how current it is, so it grows and lights up.
                         let weight = match pass {
                             Pass::Inact => 1.0 - c[1],
@@ -916,7 +1027,7 @@ impl Gfx {
                                 }
                                 let b = &b[act_look as usize];
                                 if wipe && pass == Pass::Act {
-                                    self.draw_sung(v, b, m, alpha)?;
+                                    self.draw_sung(&v.big, &v.syls, v.align, b, m, alpha)?;
                                 } else {
                                     self.draw_bmp(b, m, alpha, None);
                                 }
@@ -937,7 +1048,12 @@ impl Gfx {
                     let lines = &self.lines;
                     self.views.retain(|k, _| lines.iter().any(|l| l.idx == *k));
                     let keep: Vec<bool> = self.views.values().map(|v| self.wipes(v)).collect();
-                    self.views.values_mut().zip(keep).filter(|(_, k)| !k).for_each(|(v, _)| v.bmp = None);
+                    for (v, _) in self.views.values_mut().zip(keep).filter(|(_, k)| !k) {
+                        v.bmp = None;
+                        if let Some(b) = &mut v.bg {
+                            b.bmp = None;
+                        }
+                    }
                     self.glass_dirty = true; // settle the glass on the final positions
                 }
             }
