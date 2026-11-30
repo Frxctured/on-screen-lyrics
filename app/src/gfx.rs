@@ -1,6 +1,6 @@
 //! Direct2D / DirectComposition overlay renderer. Everything visual comes from `lyrics_core::Settings`.
 use crate::lrc::Shown;
-use lyrics_core::{Settings, rgb};
+use lyrics_core::{Align, Settings, rgb};
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
@@ -25,7 +25,8 @@ const GAP: f32 = 4.0;
 const SIDE: f32 = 12.0;
 const ANIM: Duration = Duration::from_millis(350);
 
-/// One lyric line on screen. `from`/`to` hold (y, activeness 0..1, alpha); the drawn value eases between them.
+/// One lyric line on screen. `from`/`to` hold (y, activeness 0..1, alpha, x offset); the drawn value eases between
+/// them. The x offset slides a line that changed alignment from its old side to its new one.
 /// Each line keeps a layout in both looks so it can grow into the current line and shrink back out of it.
 struct LineView {
     text: String,
@@ -33,8 +34,10 @@ struct LineView {
     big: IDWriteTextLayout,
     hs: f32,
     hb: f32,
-    from: [f32; 3],
-    to: [f32; 3],
+    align: Align,
+    second: bool,
+    from: [f32; 4],
+    to: [f32; 4],
     /// Both looks pre-drawn (small, big), used only while animating: scaling a bitmap is cheap on the GPU, while
     /// scaled text is re-rasterised on the CPU every frame. Dropped when the animation ends.
     bmp: Option<[ID2D1Bitmap1; 2]>,
@@ -43,8 +46,54 @@ struct LineView {
 fn lerp(a: f32, b: f32, p: f32) -> f32 {
     a + (b - a) * p
 }
-fn ease(v: &LineView, p: f32) -> [f32; 3] {
-    [0, 1, 2].map(|i| lerp(v.from[i], v.to[i], p))
+fn ease(v: &LineView, p: f32) -> [f32; 4] {
+    [0, 1, 2, 3].map(|i| lerp(v.from[i], v.to[i], p))
+}
+
+/// Where a line sits relative to the lines being sung.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Group {
+    Before,
+    Current,
+    After,
+}
+
+/// Alignment of a line: its group's alignment (all groups use `align` unless the advanced options are on), mirrored
+/// for the second voice of a duet.
+fn line_align(s: &Settings, group: Group, second: bool) -> Align {
+    let a = match (s.show_advanced, group) {
+        (false, _) => s.align,
+        (true, Group::Before) => s.align_before,
+        (true, Group::Current) => s.align_current,
+        (true, Group::After) => s.align_after,
+    };
+    if second { a.mirrored() } else { a }
+}
+
+/// Left edge of something `width` wide placed with `align` in a window `w` wide.
+fn line_x(align: Align, w: f32, width: f32) -> f32 {
+    match align {
+        Align::Left => SIDE,
+        Align::Center => (w - width) / 2.0,
+        Align::Right => w - SIDE - width,
+    }
+}
+
+/// The point a line grows and shrinks around, so its aligned edge stays put.
+fn origin_x(align: Align, w: f32) -> f32 {
+    match align {
+        Align::Left => SIDE,
+        Align::Center => w / 2.0,
+        Align::Right => w - SIDE,
+    }
+}
+
+fn dwrite_align(a: Align) -> DWRITE_TEXT_ALIGNMENT {
+    match a {
+        Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+        Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+    }
 }
 
 fn layer_params(w: f32, h: f32, opacity: f32, brush: Option<ID2D1Brush>) -> D2D1_LAYER_PARAMETERS1 {
@@ -448,17 +497,39 @@ impl Gfx {
             let mut views = BTreeMap::new();
             let mut tops = Vec::new();
             let mut y = 0.0;
+            let w = self.w as f32;
+            let first = self.lines.iter().find(|l| l.active).map(|l| l.idx);
             for (i, Shown { idx, line, active }) in self.lines.iter().enumerate() {
                 let text = &line.text;
-                let v = match old.remove(idx).filter(|v| !relayout && v.text == *text) {
+                let group = match first {
+                    Some(a) if *idx < a => Group::Before,
+                    _ if *active => Group::Current,
+                    _ => Group::After,
+                };
+                let align = line_align(&self.s, group, line.second);
+                let mut v = match old.remove(idx).filter(|v| !relayout && v.text == *text) {
                     Some(v) => LineView { from: ease(&v, p), ..v },
                     None => {
                         let f = &self.s.font;
                         let (small, hs) = self.layout(text, &self.fmt_small, f.inactive_size, (f.inactive_size / f.active_size).min(1.0))?;
                         let (big, hb) = self.layout(text, &self.fmt_big, f.active_size, 1.0)?;
-                        LineView { text: text.clone(), small, big, hs, hb, from: [f32::NAN; 3], to: [0.0; 3], bmp: None }
+                        for l in [&small, &big] {
+                            l.SetTextAlignment(dwrite_align(align))?;
+                        }
+                        LineView { text: text.clone(), small, big, hs, hb, align, second: line.second, from: [f32::NAN; 4], to: [0.0; 4], bmp: None }
                     }
                 };
+                if v.align != align {
+                    // Slide from the old side: the offset that keeps the text where it is under the new alignment.
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    (if *active { &v.big } else { &v.small }).GetMetrics(&mut m)?;
+                    v.from[3] += line_x(v.align, w, m.width) - line_x(align, w, m.width);
+                    for l in [&v.small, &v.big] {
+                        l.SetTextAlignment(dwrite_align(align))?;
+                    }
+                    v.align = align;
+                    v.bmp = None;
+                }
                 if i > 0 {
                     y += GAP;
                 }
@@ -481,7 +552,7 @@ impl Gfx {
             // `views` iterates in lyric order, the same order as `self.lines` and `tops`.
             let mut shift = None;
             for (sh, (v, t)) in self.lines.iter().zip(views.values_mut().zip(&tops)) {
-                v.to = [top + t, if sh.active { 1.0 } else { 0.0 }, 1.0];
+                v.to = [top + t, if sh.active { 1.0 } else { 0.0 }, 1.0, 0.0];
                 if !v.from[0].is_nan() && shift.is_none() {
                     shift = Some(v.to[0] - v.from[0]);
                 }
@@ -492,14 +563,14 @@ impl Gfx {
                 if !motion {
                     v.from = v.to;
                 } else if v.from[0].is_nan() {
-                    v.from = [v.to[0] - shift, v.to[1], 0.0]; // enters from where it would have been
+                    v.from = [v.to[0] - shift, v.to[1], 0.0, 0.0]; // enters from where it would have been
                 }
             }
             if motion {
                 // Lines that left keep moving with the rest while they fade out.
                 for (idx, v) in old {
                     let cur = ease(&v, p);
-                    views.insert(idx, LineView { from: cur, to: [cur[0] + shift, cur[1], 0.0], ..v });
+                    views.insert(idx, LineView { from: cur, to: [cur[0] + shift, cur[1], 0.0, cur[3]], ..v });
                 }
             }
             self.views = views;
@@ -540,10 +611,7 @@ impl Gfx {
             let mg = self.margin();
             let bw = (self.w as f32 - 2.0 * SIDE).max(50.0) + 2.0 * mg;
             let outline_color = hex_color(&st.outline_color, 0.9);
-            let looks = [
-                (&v.small, v.hs, st.outline_inactive, hex_color(&st.inactive_color, 1.0)),
-                (&v.big, v.hb, st.outline_active, hex_color(&st.active_color, 1.0)),
-            ];
+            let looks = [(&v.small, v.hs, st.outline_inactive, self.fill_for(v.second, false)), (&v.big, v.hb, st.outline_active, self.fill_for(v.second, true))];
             let mut out = Vec::new();
             for (layout, lh, outline, fill) in looks {
                 let size = D2D_SIZE_U { width: bw.ceil() as u32, height: (lh + 2.0 * mg).ceil() as u32 };
@@ -551,7 +619,7 @@ impl Gfx {
                 self.ctx.SetTarget(&b);
                 self.ctx.BeginDraw();
                 self.ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-                self.draw_layout(layout, Matrix3x2::translation(mg - SIDE, mg), 1.0, outline, fill, outline_color)?;
+                self.draw_layout(layout, Matrix3x2::translation(mg - SIDE, mg), 1.0, outline, fill, outline_color, v.align)?;
                 self.ctx.EndDraw(None, None)?;
                 out.push(b);
             }
@@ -560,16 +628,27 @@ impl Gfx {
         }
     }
 
+    /// Text colour of a line: the second voice's own colour when one is set.
+    fn fill_for(&self, second: bool, active: bool) -> D2D1_COLOR_F {
+        let st = &self.s.style;
+        let hex = match (second && !st.second_voice_color.is_empty(), active) {
+            (true, _) => &st.second_voice_color,
+            (false, true) => &st.active_color,
+            (false, false) => &st.inactive_color,
+        };
+        hex_color(hex, 1.0)
+    }
+
     /// Draws `layout` with `m` applied; `alpha` goes through a layer so outline and fill fade together.
-    unsafe fn draw_layout(&self, layout: &IDWriteTextLayout, m: Matrix3x2, alpha: f32, outline: f32, fill: D2D1_COLOR_F, line: D2D1_COLOR_F) -> Result<()> {
+    unsafe fn draw_layout(&self, layout: &IDWriteTextLayout, m: Matrix3x2, alpha: f32, outline: f32, fill: D2D1_COLOR_F, line: D2D1_COLOR_F, align: Align) -> Result<()> {
         unsafe {
             let ctx = &self.ctx;
             if alpha < 0.999 {
                 ctx.PushLayer(&layer_params(self.w as f32, self.h as f32, alpha, None), None);
             }
             ctx.SetTransform(&m);
-            // Centre the layout box in the window; a narrowed small layout starts further right than SIDE.
-            let x = (self.w as f32 - layout.GetMaxWidth()) / 2.0;
+            // Place the layout box on the line's side; a narrowed small layout is narrower than the window.
+            let x = line_x(align, self.w as f32, layout.GetMaxWidth());
             if outline > 0.0 {
                 self.line.SetColor(&line);
                 let r: IDWriteTextRenderer = OutlineRenderer {
@@ -627,12 +706,9 @@ impl Gfx {
                     }
                 }
                 let mg = self.margin();
-                let passes = [
-                    (&self.r.inact, false, st.outline_inactive, hex_color(&st.inactive_color, 1.0)),
-                    (&self.r.act, true, st.outline_active, hex_color(&st.active_color, 1.0)),
-                ];
+                let passes = [(&self.r.inact, false, st.outline_inactive), (&self.r.act, true, st.outline_active)];
                 let outline_color = hex_color(&st.outline_color, 0.9);
-                for (target, act_pass, outline, fill) in passes {
+                for (target, act_pass, outline) in passes {
                     ctx.SetTarget(target);
                     ctx.BeginDraw();
                     ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
@@ -645,8 +721,8 @@ impl Gfx {
                         }
                         let size = lerp(small_size, big_size, c[1]);
                         let (layout, scale) = if act_pass { (&v.big, size / big_size) } else { (&v.small, size / small_size) };
-                        // Scale around the horizontal centre, then move to the line's y.
-                        let m = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: w / 2.0 * (1.0 - scale), M32: c[0] };
+                        // Scale around the line's aligned edge, then move to its x offset and y.
+                        let m = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: origin_x(v.align, w) * (1.0 - scale) + c[3], M32: c[0] };
                         match (&v.bmp, use_bmp) {
                             (Some(b), true) => {
                                 let b = &b[act_pass as usize];
@@ -656,13 +732,13 @@ impl Gfx {
                                 ctx.DrawBitmap(b, Some(&dest), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                                 ctx.SetTransform(&Matrix3x2::identity());
                             }
-                            _ => self.draw_layout(layout, m, alpha, outline, fill, outline_color)?,
+                            _ => self.draw_layout(layout, m, alpha, outline, self.fill_for(v.second, act_pass), outline_color, v.align)?,
                         }
                     }
                     // The credit is drawn in the active pass so the line blur never makes it unreadable.
                     if let (true, Some((layout, _, _)), Some((cy, _))) = (act_pass, &self.credit_view, credit_y) {
                         let fill = hex_color(&st.inactive_color, 0.75);
-                        self.draw_layout(layout, Matrix3x2::translation(0.0, cy), 1.0, st.outline_inactive.min(1.0), fill, outline_color)?;
+                        self.draw_layout(layout, Matrix3x2::translation(0.0, cy), 1.0, st.outline_inactive.min(1.0), fill, outline_color, Align::Center)?;
                     }
                     ctx.EndDraw(None, None)?;
                 }
@@ -725,5 +801,32 @@ impl Gfx {
             drop(target);
             self.r.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyrics_core::Align;
+
+    #[test]
+    fn duet_side_mirrors_group_alignment() {
+        let mut s = Settings { align: Align::Right, ..Settings::default() };
+        assert_eq!(line_align(&s, Group::Current, true), Align::Left);
+        assert_eq!(line_align(&s, Group::Current, false), Align::Right);
+        s.align = Align::Center;
+        assert_eq!(line_align(&s, Group::After, true), Align::Center);
+        s.show_advanced = true;
+        s.align_after = Align::Left;
+        assert_eq!(line_align(&s, Group::After, false), Align::Left);
+        assert_eq!(line_align(&s, Group::After, true), Align::Right);
+        assert_eq!(line_align(&s, Group::Before, false), Align::Center);
+    }
+
+    #[test]
+    fn text_edge_per_alignment() {
+        assert_eq!(line_x(Align::Left, 900.0, 300.0), 12.0);
+        assert_eq!(line_x(Align::Center, 900.0, 300.0), 300.0);
+        assert_eq!(line_x(Align::Right, 900.0, 300.0), 588.0);
     }
 }
