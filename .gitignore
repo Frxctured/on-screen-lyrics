@@ -1,0 +1,9 @@
+/target/
+node_modules/
+/settings/dist/
+/settings/src-tauri/gen/
+# Throwaway prototypes and their screenshots (may show the desktop).
+/spike/
+/spike2/
+/docs/*.png
+.claude/settings.local.json

@@ -1,0 +1,109 @@
+/* Tokens follow Windows 11 / WinUI 3 (Fluent 2): neutrals from Common_themeresources_any.xaml, 4px control radius,
+   Segoe UI Variable, two weights, one accent used only for focus, toggles, slider fill and selection. */
+:root {
+  color-scheme: light dark;
+  --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --accent: #0067c0; --on-accent: #fff;
+  --base: #f3f3f3; --card: rgba(255, 255, 255, .7); --card-stroke: rgba(0, 0, 0, .06);
+  --control: rgba(255, 255, 255, .7); --control-stroke: rgba(0, 0, 0, .06); --strong: rgba(0, 0, 0, .447);
+  --divider: rgba(0, 0, 0, .06); --hover: rgba(0, 0, 0, .035); --selected: rgba(0, 0, 0, .06);
+  --t1: rgba(0, 0, 0, .894); --t2: rgba(0, 0, 0, .62); --t3: rgba(0, 0, 0, .447); --disabled: rgba(0, 0, 0, .36);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #60cdff; --on-accent: #000;
+    --base: #202020; --card: rgba(255, 255, 255, .051); --card-stroke: rgba(0, 0, 0, .1);
+    --control: rgba(255, 255, 255, .06); --control-stroke: rgba(255, 255, 255, .07); --strong: rgba(255, 255, 255, .545);
+    --divider: rgba(255, 255, 255, .08); --hover: rgba(255, 255, 255, .06); --selected: rgba(255, 255, 255, .09);
+    --t1: #fff; --t2: rgba(255, 255, 255, .773); --t3: rgba(255, 255, 255, .53); --disabled: rgba(255, 255, 255, .36);
+  }
+}
+@supports (color: AccentColor) { :root { --accent: AccentColor; --on-accent: AccentColorText; } }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--base); color: var(--t1); font: 400 14px/20px var(--font); }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+#app { display: flex; height: 100vh; }
+nav { width: 188px; flex: none; padding: 12px 8px; display: flex; flex-direction: column; gap: 2px; }
+nav .brand { font-weight: 600; padding: 8px 12px 14px; }
+nav button { position: relative; display: flex; align-items: center; gap: 12px; height: 36px; padding: 0 12px; border: 0; border-radius: 4px; background: none; text-align: left; }
+nav button:hover { background: var(--hover); }
+nav button.on { background: var(--selected); }
+nav button.on::before { content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 2px; background: var(--accent); }
+nav svg { flex: none; }
+nav .note { margin-top: auto; padding: 8px 12px; font-size: 12px; line-height: 16px; color: var(--t3); }
+
+.page { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.page > .scroll { flex: 1; overflow-y: auto; padding: 8px 28px 28px 20px; }
+h1 { margin: 24px 0 0; font-size: 28px; line-height: 36px; font-weight: 600; }
+.lead { margin: 4px 0 20px; color: var(--t2); }
+h3 { margin: 24px 0 8px; font-size: 14px; line-height: 20px; font-weight: 600; }
+.rows { display: flex; flex-direction: column; gap: 4px; }
+
+.row { display: flex; align-items: center; gap: 24px; min-height: 52px; padding: 8px 16px; background: var(--card); border: 1px solid var(--card-stroke); border-radius: 4px; }
+.row .text { flex: 1; min-width: 0; }
+.row .title { color: var(--t1); }
+.row .help { font-size: 12px; line-height: 16px; color: var(--t2); }
+.row .ctl { display: flex; align-items: center; gap: 8px; flex: none; }
+.row.off { opacity: .5; pointer-events: none; }
+.row.choice:hover { background: color-mix(in srgb, var(--card), var(--hover)); }
+.radio { width: 20px; height: 20px; border-radius: 50%; border: 1px solid var(--strong); display: grid; place-items: center; }
+.row.choice[aria-checked=true] .radio { border-color: var(--accent); }
+.row.choice[aria-checked=true] .radio::after { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.info { display: flex; gap: 12px; padding: 12px 16px; border-radius: 4px; background: var(--card); border: 1px solid var(--card-stroke); color: var(--t2); }
+.info svg { flex: none; color: var(--accent); }
+
+/* slider */
+input[type=range] { -webkit-appearance: none; appearance: none; width: 180px; height: 24px; background: none; margin: 0; --pct: 50%; }
+input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--accent) var(--pct), var(--strong) var(--pct)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; margin-top: -8px; border-radius: 50%; border: 1px solid var(--control-stroke);
+  background: radial-gradient(circle, var(--accent) 0 6px, var(--base) 6.5px); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); }
+input[type=range]:hover::-webkit-slider-thumb { background: radial-gradient(circle, var(--accent) 0 7px, var(--base) 7.5px); }
+input[type=range]:active::-webkit-slider-thumb { background: radial-gradient(circle, var(--accent) 0 5px, var(--base) 5.5px); }
+.num { width: 58px; height: 30px; padding: 0 8px; text-align: right; border: 1px solid var(--control-stroke); border-bottom-color: var(--strong); border-radius: 4px; background: var(--control); font-variant-numeric: tabular-nums; }
+.num:focus { outline: none; border-bottom: 2px solid var(--accent); padding-bottom: 0; }
+.unit { width: 22px; color: var(--t3); font-size: 12px; }
+.reset { width: 28px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 4px; background: none; color: var(--t2); visibility: hidden; }
+.reset.show { visibility: visible; }
+.reset:hover { background: var(--hover); }
+.reset svg { width: 16px; height: 16px; }
+
+/* toggle switch 40x20 */
+.switch { -webkit-appearance: none; appearance: none; width: 40px; height: 20px; margin: 0; border-radius: 10px; border: 1px solid var(--strong); background: transparent; position: relative; flex: none; }
+.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--t2); transition: left .1s; }
+.switch:checked { background: var(--accent); border-color: var(--accent); }
+.switch:checked::after { left: 23px; background: var(--on-accent); }
+.switch:hover::after { width: 14px; height: 14px; top: 2px; }
+.switch:checked:hover::after { left: 22px; }
+
+select, .btn { height: 32px; padding: 0 12px; border: 1px solid var(--control-stroke); border-bottom-color: var(--strong); border-radius: 4px; background: var(--control); }
+select { width: 240px; }
+select option { background: var(--base); }
+.btn:hover, select:hover { background: color-mix(in srgb, var(--control), var(--hover)); }
+.btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; padding: 0 20px; }
+.btn.primary:hover { filter: brightness(1.08); }
+.btn:disabled { color: var(--disabled); }
+input[type=color] { -webkit-appearance: none; appearance: none; width: 48px; height: 28px; padding: 0; border: 1px solid var(--strong); border-radius: 4px; background: none; }
+input[type=color]::-webkit-color-swatch-wrapper { padding: 2px; }
+input[type=color]::-webkit-color-swatch { border: 0; border-radius: 2px; }
+
+.seg { display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--control-stroke); border-radius: 4px; background: var(--control); }
+.seg button { height: 26px; padding: 0 14px; border: 0; border-radius: 3px; background: none; color: var(--t2); }
+.seg button.on { background: var(--selected); color: var(--t1); font-weight: 600; box-shadow: inset 0 -2px 0 var(--accent); }
+
+/* position picker: a monitor, click where the lyrics should sit */
+.screen { display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(3, 1fr); width: 176px; height: 110px; padding: 4px; gap: 2px; border: 2px solid var(--strong); border-radius: 6px; background: var(--control); }
+.screen button { border: 0; border-radius: 3px; background: none; display: flex; padding: 3px; }
+.screen button:hover { background: var(--hover); }
+.screen button i { display: none; width: 70%; height: 5px; margin: auto; border-radius: 2px; background: var(--accent); }
+.screen button.on i { display: block; }
+.screen button.l i { margin-left: 0; } .screen button.r i { margin-right: 0; }
+.screen button.t i { margin-top: 0; } .screen button.b i { margin-bottom: 0; }
+
+footer { display: flex; align-items: center; gap: 8px; padding: 12px 28px 12px 20px; border-top: 1px solid var(--divider); }
+footer .sp { flex: 1; }
+.scroll::-webkit-scrollbar { width: 10px; }
+.scroll::-webkit-scrollbar-thumb { background: var(--strong); border-radius: 5px; border: 3px solid var(--base); background-clip: padding-box; }
