@@ -63,7 +63,7 @@ struct Ui {
     settings: Settings,
     rect: Rect,
     shown: bool,
-    lines: Vec<(usize, String, bool)>,
+    lines: Vec<lrc::Shown>,
     capture: Option<CaptureControl<Cap, CapErr>>,
     /// Set while the settings app is open; the overlay then shows sample lyrics.
     preview_until: Option<Instant>,
@@ -171,14 +171,14 @@ fn refresh(ui: &mut Ui) {
     let (before, after) = (ui.settings.lines_before as usize, ui.settings.lines_after as usize);
     let previewing = ui.preview_until.is_some_and(|t| t > Instant::now());
     let (lines, show, credit) = if previewing {
-        let sample: Vec<lrc::Line> = SAMPLE.iter().map(|t| lrc::Line { t_ms: 0, text: t.to_string() }).collect();
-        (lrc::window(&sample, Some(4), before, after), true, None)
+        let sample: Vec<lrc::Line> = SAMPLE.iter().map(|t| lrc::Line { text: t.to_string(), ..Default::default() }).collect();
+        (lrc::window(&sample, &[4], before, after), true, None)
     } else {
         let s = SHARED.lock().unwrap();
         match (&s.lyrics, s.playing) {
             (Lyrics::Found(f), true) if !ui.paused => {
-                let idx = lrc::current_index(&f.lines, s.pos_ms() + ui.settings.sync_offset_ms as i64);
-                (lrc::window(&f.lines, idx, before, after), true, Some(f.clone()))
+                let active = lrc::active(&f.lines, s.pos_ms() + ui.settings.sync_offset_ms as i64);
+                (lrc::window(&f.lines, &active, before, after), true, Some(f.clone()))
             }
             _ => (Vec::new(), false, None),
         }

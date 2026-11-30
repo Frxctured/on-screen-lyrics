@@ -1,4 +1,5 @@
 //! Direct2D / DirectComposition overlay renderer. Everything visual comes from `lyrics_core::Settings`.
+use crate::lrc::Shown;
 use lyrics_core::{Settings, rgb};
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
@@ -119,7 +120,7 @@ pub struct Gfx {
     glass_dirty: bool,
     text_dirty: bool,
     /// Visible lines, top to bottom, as (lyric index, text, active).
-    lines: Vec<(usize, String, bool)>,
+    lines: Vec<Shown>,
     /// Lines on screen by lyric index, including ones fading out.
     views: BTreeMap<usize, LineView>,
     /// Attribution drawn small under the lyrics: layout, height, and its y eased like a line (from, to).
@@ -397,7 +398,7 @@ impl Gfx {
         }
     }
 
-    pub fn set_lines(&mut self, lines: Vec<(usize, String, bool)>) {
+    pub fn set_lines(&mut self, lines: Vec<Shown>) {
         self.lines = lines;
         self.pending = true;
     }
@@ -447,7 +448,8 @@ impl Gfx {
             let mut views = BTreeMap::new();
             let mut tops = Vec::new();
             let mut y = 0.0;
-            for (i, (idx, text, active)) in self.lines.iter().enumerate() {
+            for (i, Shown { idx, line, active }) in self.lines.iter().enumerate() {
+                let text = &line.text;
                 let v = match old.remove(idx).filter(|v| !relayout && v.text == *text) {
                     Some(v) => LineView { from: ease(&v, p), ..v },
                     None => {
@@ -478,8 +480,8 @@ impl Gfx {
             };
             // `views` iterates in lyric order, the same order as `self.lines` and `tops`.
             let mut shift = None;
-            for ((_, _, active), (v, t)) in self.lines.iter().zip(views.values_mut().zip(&tops)) {
-                v.to = [top + t, if *active { 1.0 } else { 0.0 }, 1.0];
+            for (sh, (v, t)) in self.lines.iter().zip(views.values_mut().zip(&tops)) {
+                v.to = [top + t, if sh.active { 1.0 } else { 0.0 }, 1.0];
                 if !v.from[0].is_nan() && shift.is_none() {
                     shift = Some(v.to[0] - v.from[0]);
                 }
@@ -667,7 +669,7 @@ impl Gfx {
                 if self.animating && p >= 1.0 {
                     self.animating = false;
                     let lines = &self.lines;
-                    self.views.retain(|k, _| lines.iter().any(|l| l.0 == *k));
+                    self.views.retain(|k, _| lines.iter().any(|l| l.idx == *k));
                     self.views.values_mut().for_each(|v| v.bmp = None);
                     self.glass_dirty = true; // settle the glass on the final positions
                 }
