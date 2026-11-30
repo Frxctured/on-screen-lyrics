@@ -45,10 +45,11 @@ pub fn current_index(lines: &[Line], pos_ms: i64) -> Option<usize> {
     lines.partition_point(|l| l.t_ms <= pos_ms).checked_sub(1)
 }
 
-/// The lines to show: `before` lines above and `after` below the active one (the active one is marked true).
+/// The lines to show as (index into `lines`, text, active): `before` lines above and `after` below the active one.
+/// The index lets the renderer follow a line while it scrolls.
 /// Before the first line nothing is active and the first lines are shown as upcoming. Empty lines become a note
 /// when active and are dropped otherwise.
-pub fn window(lines: &[Line], idx: Option<usize>, before: usize, after: usize) -> Vec<(String, bool)> {
+pub fn window(lines: &[Line], idx: Option<usize>, before: usize, after: usize) -> Vec<(usize, String, bool)> {
     let (start, end) = match idx {
         Some(i) => (i.saturating_sub(before), (i + after + 1).min(lines.len())),
         None => (0, (after + 1).min(lines.len())),
@@ -57,9 +58,9 @@ pub fn window(lines: &[Line], idx: Option<usize>, before: usize, after: usize) -
         .filter_map(|j| {
             let active = Some(j) == idx;
             match (lines[j].text.as_str(), active) {
-                ("", true) => Some(("♪".to_string(), true)),
+                ("", true) => Some((j, "♪".to_string(), true)),
                 ("", false) => None,
-                (t, a) => Some((t.to_string(), a)),
+                (t, a) => Some((j, t.to_string(), a)),
             }
         })
         .collect()
@@ -103,9 +104,9 @@ mod tests {
 [00:02]b
 [00:03]
 [00:04]d");
-        assert_eq!(window(&l, Some(1), 1, 1), vec![("a".into(), false), ("b".into(), true)]); // empty next line dropped
-        assert_eq!(window(&l, Some(2), 1, 1), vec![("b".into(), false), ("♪".into(), true), ("d".into(), false)]);
-        assert_eq!(window(&l, None, 1, 1), vec![("a".into(), false), ("b".into(), false)]);
-        assert_eq!(window(&l, Some(3), 1, 1), vec![("d".to_string(), true)]);
+        assert_eq!(window(&l, Some(1), 1, 1), vec![(0, "a".into(), false), (1, "b".into(), true)]); // empty next line dropped
+        assert_eq!(window(&l, Some(2), 1, 1), vec![(1, "b".into(), false), (2, "♪".into(), true), (3, "d".into(), false)]);
+        assert_eq!(window(&l, None, 1, 1), vec![(0, "a".into(), false), (1, "b".into(), false)]);
+        assert_eq!(window(&l, Some(3), 1, 1), vec![(3, "d".to_string(), true)]);
     }
 }

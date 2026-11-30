@@ -36,7 +36,7 @@ impl Anchor {
         }
     }
     /// Vertical slot 0 = top, 1 = middle, 2 = bottom.
-    fn v(self) -> i32 {
+    pub fn v(self) -> i32 {
         use Anchor::*;
         match self {
             TopLeft | TopCenter | TopRight => 0,
@@ -145,6 +145,9 @@ pub struct Settings {
     pub blur: Blur,
     /// Positive shows lyrics earlier.
     pub sync_offset_ms: i32,
+    /// Most glass blur updates per second. The screen behind is only captured when it changes; each update costs CPU.
+    /// Not part of the look, so presets leave it alone.
+    pub glass_fps: u32,
     /// Off (default): the overlay is hidden from screenshots, recordings and screen sharing, and from its own glass capture.
     pub allow_capture: bool,
     pub autostart: bool,
@@ -162,6 +165,7 @@ impl Default for Settings {
             style: Style::default(),
             blur: Blur::default(),
             sync_offset_ms: 0,
+            glass_fps: 15,
             allow_capture: false,
             autostart: false,
             setup_done: false,
@@ -274,6 +278,7 @@ impl Settings {
         b.glass_feather = clampf(b.glass_feather, 0.1, 1.0);
         b.glass_padding = clampf(b.glass_padding, 0.0, 200.0);
         self.sync_offset_ms = self.sync_offset_ms.clamp(-10_000, 10_000);
+        self.glass_fps = self.glass_fps.clamp(5, 30);
     }
 
     /// Overlay window rectangle on a monitor of the given size (monitor at 0,0).
@@ -283,8 +288,10 @@ impl Settings {
         let to_px = |v: f32, whole: f32| if p.unit == Unit::Percent { v / 100.0 * whole } else { v };
         let w = to_px(p.width, mw).clamp(200.0, mw) as u32;
         let lines = (self.lines_before + self.lines_after) as f32;
-        // The last term is room for the small source credit line some lyrics must show (12 px text, see app/src/gfx.rs).
-        let content = self.font.active_size * 1.4 + lines * (self.font.inactive_size * 1.4 + 4.0) + 12.0 * 1.4 + 10.0;
+        // Every line may wrap to 2 rows (MAX_ROWS in app/src/gfx.rs). The last term is room for the small source credit
+        // line some lyrics must show (12 px text).
+        let row = |size: f32| size * 1.4 * 2.0;
+        let content = row(self.font.active_size) + lines * (row(self.font.inactive_size) + 4.0) + 12.0 * 1.4 + 10.0;
         let h = ((content + 2.0 * self.blur.glass_padding).ceil() as u32).clamp(60, mon_h);
         let (ox, oy) = (to_px(p.offset_x, mw), to_px(p.offset_y, mh));
         let x = match p.anchor.h() {
@@ -338,6 +345,7 @@ mod tests {
         let mut base = Settings::default();
         base.position.anchor = Anchor::TopRight;
         base.sync_offset_ms = 250;
+        base.glass_fps = 8;
         base.allow_capture = true;
         for name in PRESETS {
             let s = base.with_preset(name).unwrap();
@@ -346,6 +354,7 @@ mod tests {
             assert_eq!(s, clamped, "preset {name} changes under sanitize");
             assert_eq!(s.position, base.position);
             assert_eq!(s.sync_offset_ms, 250);
+            assert_eq!(s.glass_fps, 8);
             assert!(s.allow_capture);
             assert_eq!(s.preset, name);
         }

@@ -12,7 +12,7 @@ Line-synced lyrics for whatever is playing, drawn as a transparent, click-throug
 
 | Folder | What |
 |---|---|
-| `app` | Overlay and tray (`app.exe`), plus dev tools `fake_player` and `send_settings` |
+| `app` | Overlay and tray (`OnScreenLyrics.exe`), plus dev tools `fake_player` and `send_settings` |
 | `core` | Settings schema, presets, IPC shared by both programs |
 | `settings` | Settings window and setup wizard (Tauri 2, TypeScript) |
 | `docs` | Design notes |
@@ -26,7 +26,7 @@ cargo build --release -p app
 cd settings && npm install && npm run tauri build -- --no-bundle
 ```
 
-Run `target/release/app.exe`. The first start opens the setup wizard.
+Run `target/release/OnScreenLyrics.exe`. The first start opens the setup wizard.
 
 ### Spicy Lyrics key (optional)
 
@@ -36,4 +36,4 @@ Without a key the app uses LRCLIB only. To add Spicy Lyrics as a second source, 
 2. Enable client access and add the **No origin header** allowlist entry.
 3. Copy `.env.example` to `.env` and set `SL_PK=sl_pk_...`, then rebuild. `SL_PK` can also be set as an environment variable, for example from a CI secret.
 
-The key is built into `app.exe` and is public by design. Never use a secret key (`sl_sk_...`); the build refuses one.
+The key is built into `OnScreenLyrics.exe` and is public by design. Never use a secret key (`sl_sk_...`); the build refuses one.

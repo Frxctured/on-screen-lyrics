@@ -1,6 +1,8 @@
 //! Direct2D / DirectComposition overlay renderer. Everything visual comes from `lyrics_core::Settings`.
 use lyrics_core::{Settings, rgb};
+use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -13,12 +15,58 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::*;
 use windows_numerics::{Matrix3x2, Vector2};
 
-const OTHER: u8 = 0;
-const ACTIVE: u8 = 1;
-const CREDIT: u8 = 2;
 /// Must match the room `Settings::window_rect` reserves for the credit line.
 const CREDIT_SIZE: f32 = 12.0;
 const CREDIT_GAP: f32 = 6.0;
+/// A line wraps to at most this many rows; past that it shrinks. `Settings::window_rect` reserves room for it.
+const MAX_ROWS: u32 = 2;
+const GAP: f32 = 4.0;
+const SIDE: f32 = 12.0;
+const ANIM: Duration = Duration::from_millis(350);
+
+/// One lyric line on screen. `from`/`to` hold (y, activeness 0..1, alpha); the drawn value eases between them.
+/// Each line keeps a layout in both looks so it can grow into the current line and shrink back out of it.
+struct LineView {
+    text: String,
+    small: IDWriteTextLayout,
+    big: IDWriteTextLayout,
+    hs: f32,
+    hb: f32,
+    from: [f32; 3],
+    to: [f32; 3],
+    /// Both looks pre-drawn (small, big), used only while animating: scaling a bitmap is cheap on the GPU, while
+    /// scaled text is re-rasterised on the CPU every frame. Dropped when the animation ends.
+    bmp: Option<[ID2D1Bitmap1; 2]>,
+}
+
+fn lerp(a: f32, b: f32, p: f32) -> f32 {
+    a + (b - a) * p
+}
+fn ease(v: &LineView, p: f32) -> [f32; 3] {
+    [0, 1, 2].map(|i| lerp(v.from[i], v.to[i], p))
+}
+
+fn layer_params(w: f32, h: f32, opacity: f32, brush: Option<ID2D1Brush>) -> D2D1_LAYER_PARAMETERS1 {
+    D2D1_LAYER_PARAMETERS1 {
+        contentBounds: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h },
+        geometricMask: ManuallyDrop::new(None),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: Matrix3x2::identity(),
+        opacity,
+        opacityBrush: ManuallyDrop::new(brush),
+        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+    }
+}
+
+/// Windows "Animation effects" (Settings > Accessibility > Visual effects). Off means no line animation.
+fn client_animations() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut on = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut BOOL as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
 
 fn f32b(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
@@ -35,6 +83,8 @@ fn hex_color(hex: &str, a: f32) -> D2D1_COLOR_F {
 struct Res {
     swap: IDXGISwapChain1,
     glass: ID2D1Bitmap1,
+    /// The finished, masked glass. Redrawn only when `glass_dirty`, so animation frames do not re-run the blurs.
+    glass_done: ID2D1Bitmap1,
     act: ID2D1Bitmap1,
     inact: ID2D1Bitmap1,
     blur_in: ID2D1Effect,
@@ -66,11 +116,21 @@ pub struct Gfx {
     w: u32,
     h: u32,
     have_glass: bool,
+    glass_dirty: bool,
     text_dirty: bool,
-    /// Visible lines, top to bottom; `true` marks the active line.
-    lines: Vec<(String, bool)>,
-    /// Attribution drawn small under the lyrics.
+    /// Visible lines, top to bottom, as (lyric index, text, active).
+    lines: Vec<(usize, String, bool)>,
+    /// Lines on screen by lyric index, including ones fading out.
+    views: BTreeMap<usize, LineView>,
+    /// Attribution drawn small under the lyrics: layout, height, and its y eased like a line (from, to).
     credit: Option<String>,
+    credit_view: Option<(IDWriteTextLayout, f32, [f32; 2])>,
+    /// Lines or credit changed: positions are recomputed on the next render.
+    pending: bool,
+    /// Text formats or size changed: every layout is rebuilt and nothing animates.
+    relayout: bool,
+    anim_at: Instant,
+    animating: bool,
 }
 
 unsafe fn bitmap_props(target: bool) -> D2D1_BITMAP_PROPERTIES1 {
@@ -98,6 +158,8 @@ struct OutlineRenderer {
     brush: ID2D1SolidColorBrush,
     style: ID2D1StrokeStyle,
     width: f32,
+    /// The line's transform; glyph runs are placed inside it.
+    base: Matrix3x2,
 }
 
 impl IDWritePixelSnapping_Impl for OutlineRenderer_Impl {
@@ -145,9 +207,9 @@ impl IDWriteTextRenderer_Impl for OutlineRenderer_Impl {
                 &sink.cast::<ID2D1SimplifiedGeometrySink>()?,
             )?;
             sink.Close()?;
-            self.ctx.SetTransform(&Matrix3x2::translation(x, y));
+            self.ctx.SetTransform(&(Matrix3x2::translation(x, y) * self.base));
             self.ctx.DrawGeometry(&geo, &self.brush, self.width, &self.style);
-            self.ctx.SetTransform(&Matrix3x2::identity());
+            self.ctx.SetTransform(&self.base);
         }
         Ok(())
     }
@@ -200,7 +262,8 @@ impl Gfx {
             let r = Self::build_res(&dev, &factory, &ctx, &visual, &dcomp, w, h)?;
             let mut g = Gfx {
                 dev, dxgi, factory, ctx, d2d, _dcomp: dcomp, _dtarget: dtarget, visual, dw, stroke, fill, line, fmt_big, fmt_small,
-                fmt_credit, r, s: s.clone(), w, h, have_glass: false, text_dirty: true, lines: Vec::new(), credit: None,
+                fmt_credit, r, s: s.clone(), w, h, have_glass: false, glass_dirty: true, text_dirty: true, lines: Vec::new(), views: BTreeMap::new(), credit: None, credit_view: None, pending: false,
+                relayout: true, anim_at: Instant::now(), animating: false,
             };
             g.apply_params()?;
             Ok(g)
@@ -213,7 +276,7 @@ impl Gfx {
             let family: Vec<u16> = s.font.family.encode_utf16().chain(std::iter::once(0)).collect();
             let fmt = dw.CreateTextFormat(PCWSTR(family.as_ptr()), None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
             fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             Ok(fmt)
         }
     }
@@ -223,7 +286,7 @@ impl Gfx {
             let family: Vec<u16> = s.font.family.encode_utf16().chain(std::iter::once(0)).collect();
             let fmt = dw.CreateTextFormat(PCWSTR(family.as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, CREDIT_SIZE, w!("en-us"))?;
             fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             Ok(fmt)
         }
     }
@@ -255,6 +318,7 @@ impl Gfx {
             dcomp.Commit()?;
             let size = D2D_SIZE_U { width: w, height: h };
             let glass = ctx.CreateBitmap(size, None, 0, &bitmap_props(false))?;
+            let glass_done = ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
             let act = ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
             let inact = ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
             let blur_in = effect(ctx, &CLSID_D2D1GaussianBlur, &glass)?;
@@ -267,7 +331,7 @@ impl Gfx {
             shadow_inact.SetInput(0, &blur_inact.GetOutput()?, true);
             let shadow_act = effect(ctx, &CLSID_D2D1Shadow, &act)?;
             let mask = Self::make_mask(ctx, w, h, 0.65)?;
-            Ok(Res { swap, glass, act, inact, blur_in, blur_out, blur_inact, shadow_inact, shadow_act, mask })
+            Ok(Res { swap, glass, glass_done, act, inact, blur_in, blur_out, blur_inact, shadow_inact, shadow_act, mask })
         }
     }
 
@@ -312,6 +376,9 @@ impl Gfx {
             self.fmt_small = Self::format(&self.dw, &self.s, false)?;
             self.fmt_credit = Self::credit_format(&self.dw, &self.s)?;
             self.text_dirty = true;
+            self.glass_dirty = true;
+            self.relayout = true;
+            self.pending = true;
         }
         Ok(())
     }
@@ -330,14 +397,117 @@ impl Gfx {
         }
     }
 
-    pub fn set_lines(&mut self, lines: Vec<(String, bool)>) {
+    pub fn set_lines(&mut self, lines: Vec<(usize, String, bool)>) {
         self.lines = lines;
-        self.text_dirty = true;
+        self.pending = true;
     }
 
     pub fn set_credit(&mut self, credit: Option<String>) {
         self.credit = credit;
-        self.text_dirty = true;
+        self.pending = true;
+    }
+
+    /// True while lines are moving; the caller then renders about every frame.
+    pub fn animating(&self) -> bool {
+        self.animating
+    }
+
+    fn progress(&self) -> f32 {
+        let p = (self.anim_at.elapsed().as_secs_f32() / ANIM.as_secs_f32()).min(1.0);
+        1.0 - (1.0 - p).powi(3) // ease-out cubic
+    }
+
+    /// Wrapped layout that shrinks (to 60 % at most) while it needs more than `MAX_ROWS` rows.
+    unsafe fn layout(&self, text: &str, fmt: &IDWriteTextFormat, size: f32) -> Result<(IDWriteTextLayout, f32)> {
+        unsafe {
+            let utf16: Vec<u16> = text.encode_utf16().collect();
+            let avail = (self.w as f32 - 2.0 * SIDE).max(50.0);
+            let layout = self.dw.CreateTextLayout(&utf16, fmt, avail, self.h as f32)?;
+            let mut cur = size;
+            loop {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut m)?;
+                if m.lineCount <= MAX_ROWS || cur <= size * 0.6 {
+                    return Ok((layout, m.height));
+                }
+                cur *= 0.9;
+                layout.SetFontSize(cur, DWRITE_TEXT_RANGE { startPosition: 0, length: utf16.len() as u32 })?;
+            }
+        }
+    }
+
+    /// Lays out new lines and gives every line its new target. Lines that stay on screen ease there; lines that
+    /// come or go slide along with them while fading. With no line in common (new song, seek, settings) it snaps.
+    unsafe fn retarget(&mut self) -> Result<()> {
+        unsafe {
+            let p = self.progress();
+            let relayout = std::mem::take(&mut self.relayout);
+            let mut old = std::mem::take(&mut self.views);
+            let mut views = BTreeMap::new();
+            let mut tops = Vec::new();
+            let mut y = 0.0;
+            for (i, (idx, text, active)) in self.lines.iter().enumerate() {
+                let v = match old.remove(idx).filter(|v| !relayout && v.text == *text) {
+                    Some(v) => LineView { from: ease(&v, p), ..v },
+                    None => {
+                        let (small, hs) = self.layout(text, &self.fmt_small, self.s.font.inactive_size)?;
+                        let (big, hb) = self.layout(text, &self.fmt_big, self.s.font.active_size)?;
+                        LineView { text: text.clone(), small, big, hs, hb, from: [f32::NAN; 3], to: [0.0; 3], bmp: None }
+                    }
+                };
+                if i > 0 {
+                    y += GAP;
+                }
+                tops.push(y);
+                y += if *active { v.hb } else { v.hs };
+                views.insert(*idx, v);
+            }
+            let credit = match &self.credit {
+                Some(c) => Some(self.layout(c, &self.fmt_credit, CREDIT_SIZE)?),
+                None => None,
+            };
+            let total = y + credit.as_ref().map_or(0.0, |c| CREDIT_GAP + c.1);
+            let (h, pad) = (self.h as f32, self.s.blur.glass_padding);
+            // The block hugs the screen edge it is anchored to, so wrapped lines grow away from that edge.
+            let top = match self.s.position.anchor.v() {
+                0 => pad,
+                2 => h - pad - total,
+                _ => (h - total) / 2.0,
+            };
+            // `views` iterates in lyric order, the same order as `self.lines` and `tops`.
+            let mut shift = None;
+            for ((_, _, active), (v, t)) in self.lines.iter().zip(views.values_mut().zip(&tops)) {
+                v.to = [top + t, if *active { 1.0 } else { 0.0 }, 1.0];
+                if !v.from[0].is_nan() && shift.is_none() {
+                    shift = Some(v.to[0] - v.from[0]);
+                }
+            }
+            let motion = shift.is_some() && client_animations();
+            let shift = shift.unwrap_or(0.0);
+            for v in views.values_mut() {
+                if !motion {
+                    v.from = v.to;
+                } else if v.from[0].is_nan() {
+                    v.from = [v.to[0] - shift, v.to[1], 0.0]; // enters from where it would have been
+                }
+            }
+            if motion {
+                // Lines that left keep moving with the rest while they fade out.
+                for (idx, v) in old {
+                    let cur = ease(&v, p);
+                    views.insert(idx, LineView { from: cur, to: [cur[0] + shift, cur[1], 0.0], ..v });
+                }
+            }
+            self.views = views;
+            let credit_y = top + y + CREDIT_GAP;
+            let prev = self.credit_view.as_ref().map(|(_, _, f)| lerp(f[0], f[1], p));
+            self.credit_view = credit.map(|(l, ch)| (l, ch, [prev.filter(|_| motion).unwrap_or(credit_y), credit_y]));
+            self.anim_at = Instant::now();
+            self.animating = motion;
+            self.text_dirty = true;
+            self.glass_dirty = true;
+        }
+        Ok(())
     }
 
     pub fn set_glass(&mut self, bgra: &[u8]) {
@@ -346,6 +516,7 @@ impl Gfx {
                 let _ = self.r.glass.CopyFromMemory(None, bgra.as_ptr() as _, self.w * 4);
             }
             self.have_glass = true;
+            self.glass_dirty = true;
         }
     }
 
@@ -353,79 +524,174 @@ impl Gfx {
         self.have_glass = false;
     }
 
-    unsafe fn draw_layout(&self, layout: &IDWriteTextLayout, y: f32, outline: f32, fill: D2D1_COLOR_F, line: D2D1_COLOR_F) -> Result<()> {
+    /// Room around a pre-drawn line for its outline.
+    fn margin(&self) -> f32 {
+        self.s.style.outline_active.max(self.s.style.outline_inactive) + 2.0
+    }
+
+    /// Pre-draws a line in the small (other lines) and big (current line) look. Call outside BeginDraw.
+    unsafe fn line_bitmaps(&self, v: &LineView) -> Result<[ID2D1Bitmap1; 2]> {
         unsafe {
+            let st = &self.s.style;
+            let mg = self.margin();
+            let bw = (self.w as f32 - 2.0 * SIDE).max(50.0) + 2.0 * mg;
+            let outline_color = hex_color(&st.outline_color, 0.9);
+            let looks = [
+                (&v.small, v.hs, st.outline_inactive, hex_color(&st.inactive_color, 1.0)),
+                (&v.big, v.hb, st.outline_active, hex_color(&st.active_color, 1.0)),
+            ];
+            let mut out = Vec::new();
+            for (layout, lh, outline, fill) in looks {
+                let size = D2D_SIZE_U { width: bw.ceil() as u32, height: (lh + 2.0 * mg).ceil() as u32 };
+                let b = self.ctx.CreateBitmap(size, None, 0, &bitmap_props(true))?;
+                self.ctx.SetTarget(&b);
+                self.ctx.BeginDraw();
+                self.ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+                self.draw_layout(layout, Matrix3x2::translation(mg - SIDE, mg), 1.0, outline, fill, outline_color)?;
+                self.ctx.EndDraw(None, None)?;
+                out.push(b);
+            }
+            self.ctx.SetTarget(None);
+            Ok([out.remove(0), out.remove(0)])
+        }
+    }
+
+    /// Draws `layout` with `m` applied; `alpha` goes through a layer so outline and fill fade together.
+    unsafe fn draw_layout(&self, layout: &IDWriteTextLayout, m: Matrix3x2, alpha: f32, outline: f32, fill: D2D1_COLOR_F, line: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            let ctx = &self.ctx;
+            if alpha < 0.999 {
+                ctx.PushLayer(&layer_params(self.w as f32, self.h as f32, alpha, None), None);
+            }
+            ctx.SetTransform(&m);
             if outline > 0.0 {
                 self.line.SetColor(&line);
                 let r: IDWriteTextRenderer = OutlineRenderer {
-                    ctx: self.ctx.clone(),
+                    ctx: ctx.clone(),
                     d2d: self.d2d.clone(),
                     brush: self.line.clone(),
                     style: self.stroke.clone(),
                     width: outline * 2.0, // stroke is centred on the edge; the fill covers the inner half
+                    base: m,
                 }
                 .into();
-                layout.Draw(None, &r, 0.0, y)?;
+                layout.Draw(None, &r, SIDE, 0.0)?;
             }
             self.fill.SetColor(&fill);
-            self.ctx.DrawTextLayout(Vector2 { X: 0.0, Y: y }, layout, &self.fill, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            ctx.DrawTextLayout(Vector2 { X: SIDE, Y: 0.0 }, layout, &self.fill, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            ctx.SetTransform(&Matrix3x2::identity());
+            if alpha < 0.999 {
+                ctx.PopLayer();
+            }
         }
         Ok(())
     }
 
     pub unsafe fn render(&mut self) -> Result<()> {
         unsafe {
+            if std::mem::take(&mut self.pending) {
+                self.retarget()?;
+            }
             let ctx = self.ctx.clone();
             let (w, h) = (self.w as f32, self.h as f32);
             let st = self.s.style.clone();
-            if self.text_dirty {
+            let p = self.progress();
+            let (small_size, big_size) = (self.s.font.inactive_size, self.s.font.active_size);
+            // Vertical extent of what is on screen now, for the glass.
+            let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+            for v in self.views.values().filter(|v| v.to[2] > 0.0) {
+                let c = ease(v, p);
+                top = top.min(c[0]);
+                bottom = bottom.max(c[0] + lerp(v.hs, v.hb, c[1]));
+            }
+            let credit_y = self.credit_view.as_ref().map(|(_, ch, y)| (lerp(y[0], y[1], p), *ch));
+            if let Some((cy, ch)) = credit_y {
+                top = top.min(cy);
+                bottom = bottom.max(cy + ch);
+            }
+            if self.text_dirty || self.animating {
                 self.text_dirty = false;
-                // Lay out every visible line (shrinking long ones to fit) and stack them centred vertically.
-                let gap = 4.0;
-                let avail = (w - 24.0).max(50.0);
-                let mut items = Vec::new();
-                let credit = self.credit.iter().map(|c| (c.clone(), CREDIT));
-                for (text, kind) in self.lines.iter().map(|(t, a)| (t.clone(), if *a { ACTIVE } else { OTHER })).chain(credit) {
-                    let fmt = match kind { ACTIVE => &self.fmt_big, CREDIT => &self.fmt_credit, _ => &self.fmt_small };
-                    let utf16: Vec<u16> = text.encode_utf16().collect();
-                    let layout = self.dw.CreateTextLayout(&utf16, fmt, w, h)?;
-                    let mut m = DWRITE_TEXT_METRICS::default();
-                    layout.GetMetrics(&mut m)?;
-                    if m.width > avail {
-                        let base = match kind { ACTIVE => self.s.font.active_size, CREDIT => CREDIT_SIZE, _ => self.s.font.inactive_size };
-                        layout.SetFontSize((base * avail / m.width).max(base * 0.5), DWRITE_TEXT_RANGE { startPosition: 0, length: utf16.len() as u32 })?;
-                        layout.GetMetrics(&mut m)?;
+                // Mid-animation frames draw pre-drawn bitmaps; the last frame draws sharp text again.
+                let use_bmp = self.animating && p < 1.0;
+                if use_bmp {
+                    let missing: Vec<usize> = self.views.iter().filter(|(_, v)| v.bmp.is_none()).map(|(k, _)| *k).collect();
+                    for k in missing {
+                        let b = self.line_bitmaps(&self.views[&k])?;
+                        self.views.get_mut(&k).unwrap().bmp = Some(b);
                     }
-                    // The credit sits a little apart from the lyrics.
-                    items.push((layout, kind, m.height + if kind == CREDIT { CREDIT_GAP } else { 0.0 }));
                 }
-                let total: f32 = items.iter().map(|i| i.2).sum::<f32>() + gap * items.len().saturating_sub(1) as f32;
-                let mut y = (h - total) / 2.0;
-                let mut placed = Vec::new();
-                for (layout, kind, lh) in items {
-                    placed.push((layout, kind, y + if kind == CREDIT { CREDIT_GAP } else { 0.0 }));
-                    y += lh + gap;
-                }
+                let mg = self.margin();
                 let passes = [
                     (&self.r.inact, false, st.outline_inactive, hex_color(&st.inactive_color, 1.0)),
                     (&self.r.act, true, st.outline_active, hex_color(&st.active_color, 1.0)),
                 ];
+                let outline_color = hex_color(&st.outline_color, 0.9);
                 for (target, act_pass, outline, fill) in passes {
                     ctx.SetTarget(target);
                     ctx.BeginDraw();
                     ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-                    for (layout, kind, y) in &placed {
-                        // The credit is drawn in the active pass so the line blur never makes it unreadable.
-                        let (outline, fill) = match *kind {
-                            ACTIVE if act_pass => (outline, fill),
-                            OTHER if !act_pass => (outline, fill),
-                            CREDIT if act_pass => (st.outline_inactive.min(1.0), hex_color(&st.inactive_color, 0.75)),
-                            _ => continue,
-                        };
-                        self.draw_layout(layout, *y, outline, fill, hex_color(&st.outline_color, 0.9))?;
+                    for v in self.views.values() {
+                        let c = ease(v, p);
+                        // A line is drawn in both looks, weighted by how current it is, so it grows and lights up.
+                        let alpha = c[2] * if act_pass { c[1] } else { 1.0 - c[1] };
+                        if alpha < 0.004 {
+                            continue;
+                        }
+                        let size = lerp(small_size, big_size, c[1]);
+                        let (layout, scale) = if act_pass { (&v.big, size / big_size) } else { (&v.small, size / small_size) };
+                        // Scale around the horizontal centre, then move to the line's y.
+                        let m = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: w / 2.0 * (1.0 - scale), M32: c[0] };
+                        match (&v.bmp, use_bmp) {
+                            (Some(b), true) => {
+                                let b = &b[act_pass as usize];
+                                let sz = b.GetSize();
+                                ctx.SetTransform(&m);
+                                let dest = D2D_RECT_F { left: SIDE - mg, top: -mg, right: SIDE - mg + sz.width, bottom: -mg + sz.height };
+                                ctx.DrawBitmap(b, Some(&dest), alpha, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                                ctx.SetTransform(&Matrix3x2::identity());
+                            }
+                            _ => self.draw_layout(layout, m, alpha, outline, fill, outline_color)?,
+                        }
+                    }
+                    // The credit is drawn in the active pass so the line blur never makes it unreadable.
+                    if let (true, Some((layout, _, _)), Some((cy, _))) = (act_pass, &self.credit_view, credit_y) {
+                        let fill = hex_color(&st.inactive_color, 0.75);
+                        self.draw_layout(layout, Matrix3x2::translation(0.0, cy), 1.0, st.outline_inactive.min(1.0), fill, outline_color)?;
                     }
                     ctx.EndDraw(None, None)?;
                 }
+                if self.animating && p >= 1.0 {
+                    self.animating = false;
+                    let lines = &self.lines;
+                    self.views.retain(|k, _| lines.iter().any(|l| l.0 == *k));
+                    self.views.values_mut().for_each(|v| v.bmp = None);
+                    self.glass_dirty = true; // settle the glass on the final positions
+                }
+            }
+
+            let lin = D2D1_INTERPOLATION_MODE_LINEAR;
+            let over = D2D1_COMPOSITE_MODE_SOURCE_OVER;
+            let layer = |opacity: f32, brush: Option<ID2D1Brush>| layer_params(w, h, opacity, brush);
+            let glass_on = self.s.blur.glass_enabled && !self.s.allow_capture && self.have_glass && top < bottom;
+            if glass_on && std::mem::take(&mut self.glass_dirty) {
+                ctx.SetTarget(&self.r.glass_done);
+                ctx.BeginDraw();
+                ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
+                // The glass covers the text block plus padding, not the whole (taller, wrap-ready) window.
+                let pad = self.s.blur.glass_padding;
+                let mask = &self.r.mask;
+                mask.SetCenter(Vector2 { X: w / 2.0, Y: (top + bottom) / 2.0 });
+                mask.SetRadiusX(w / 2.0);
+                mask.SetRadiusY((bottom - top) / 2.0 + pad);
+                if self.s.blur.glass_outside > 0.0 {
+                    ctx.PushAxisAlignedClip(&D2D_RECT_F { left: 0.0, top: top - pad, right: w, bottom: bottom + pad }, D2D1_ANTIALIAS_MODE_ALIASED);
+                    ctx.DrawImage(&self.r.blur_out.GetOutput()?, None, None, lin, over);
+                    ctx.PopAxisAlignedClip();
+                }
+                ctx.PushLayer(&layer(1.0, Some(self.r.mask.cast::<ID2D1Brush>()?)), None);
+                ctx.DrawImage(&self.r.blur_in.GetOutput()?, None, None, lin, over);
+                ctx.PopLayer();
+                ctx.EndDraw(None, None)?;
             }
 
             let sfc: IDXGISurface = self.r.swap.GetBuffer(0)?;
@@ -435,25 +701,8 @@ impl Gfx {
             ctx.SetTarget(&target);
             ctx.BeginDraw();
             ctx.Clear(Some(&color(0.0, 0.0, 0.0, 0.0)));
-            let lin = D2D1_INTERPOLATION_MODE_LINEAR;
-            let over = D2D1_COMPOSITE_MODE_SOURCE_OVER;
-            let layer = |opacity: f32, brush: Option<ID2D1Brush>| D2D1_LAYER_PARAMETERS1 {
-                contentBounds: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h },
-                geometricMask: ManuallyDrop::new(None),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity,
-                opacityBrush: ManuallyDrop::new(brush),
-                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-            };
-            let glass_on = self.s.blur.glass_enabled && !self.s.allow_capture;
-            if self.have_glass && glass_on {
-                if self.s.blur.glass_outside > 0.0 {
-                    ctx.DrawImage(&self.r.blur_out.GetOutput()?, None, None, lin, over);
-                }
-                ctx.PushLayer(&layer(1.0, Some(self.r.mask.cast::<ID2D1Brush>()?)), None);
-                ctx.DrawImage(&self.r.blur_in.GetOutput()?, None, None, lin, over);
-                ctx.PopLayer();
+            if glass_on {
+                ctx.DrawImage(&self.r.glass_done, None, None, lin, over);
             }
             let off = Vector2 { X: 0.0, Y: st.shadow_offset_y };
             // Opacity is applied here (not in the brushes) so outline and fill fade together.

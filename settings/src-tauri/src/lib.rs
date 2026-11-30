@@ -11,7 +11,7 @@ const AUTOSTART_NAME: &str = "OnScreenLyrics";
 
 /// The overlay executable sits next to this one.
 fn overlay_exe() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join("app.exe"))
+    Some(std::env::current_exe().ok()?.parent()?.join("OnScreenLyrics.exe"))
 }
 
 #[tauri::command]

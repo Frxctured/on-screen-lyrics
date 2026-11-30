@@ -38,6 +38,7 @@ const TRAY_ID: u32 = 1;
 const SETTINGS_TITLE: PCWSTR = w!("On Screen Lyrics - Settings");
 const TIMER_TICK: usize = 1;
 const TIMER_PREVIEW: usize = 2;
+const TIMER_ANIM: usize = 3;
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(3);
 type CapErr = Box<dyn std::error::Error + Send + Sync>;
 
@@ -62,7 +63,7 @@ struct Ui {
     settings: Settings,
     rect: Rect,
     shown: bool,
-    lines: Vec<(String, bool)>,
+    lines: Vec<(usize, String, bool)>,
     capture: Option<CaptureControl<Cap, CapErr>>,
     /// Set while the settings app is open; the overlay then shows sample lyrics.
     preview_until: Option<Instant>,
@@ -98,6 +99,14 @@ fn draw(ui: &mut Ui) {
     if let Err(e) = unsafe { ui.gfx.render() } {
         log(&format!("render error: {e:?}"));
     }
+    // About one frame per vsync while lines move; nothing otherwise.
+    unsafe {
+        if ui.gfx.animating() {
+            SetTimer(Some(ui.hwnd), TIMER_ANIM, 15, None);
+        } else {
+            let _ = KillTimer(Some(ui.hwnd), TIMER_ANIM);
+        }
+    }
 }
 
 fn monitor_size() -> (u32, u32) {
@@ -121,7 +130,7 @@ fn stop_capture(ui: &mut Ui) {
 fn sync_capture(ui: &mut Ui) {
     let want = ui.shown && ui.settings.blur.glass_enabled && !ui.settings.allow_capture;
     if want && ui.capture.is_none() {
-        ui.capture = start_capture(ui.hwnd, ui.rect);
+        ui.capture = start_capture(ui.hwnd, ui.rect, ui.settings.glass_fps);
         dlog(&format!("capture started: {}", ui.capture.is_some()));
     } else if !want {
         stop_capture(ui);
@@ -238,7 +247,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_STATE | WM_TIMER => {
             UI.with(|u| {
                 if let Some(ui) = u.borrow_mut().as_mut() {
-                    if msg == WM_TIMER && wp.0 == TIMER_PREVIEW && ui.preview_until.is_some_and(|t| t <= Instant::now()) {
+                    if msg == WM_TIMER && wp.0 == TIMER_ANIM {
+                        if ui.shown {
+                            draw(ui);
+                        } else {
+                            unsafe {
+                                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                            }
+                        }
+                    } else if msg == WM_TIMER && wp.0 == TIMER_PREVIEW && ui.preview_until.is_some_and(|t| t <= Instant::now()) {
                         ui.preview_until = None;
                         unsafe {
                             let _ = KillTimer(Some(hwnd), TIMER_PREVIEW);
@@ -424,13 +441,13 @@ impl GraphicsCaptureApiHandler for Cap {
 }
 
 /// Glass-blur capture of the screen region behind the overlay.
-fn start_capture(hwnd: HWND, rect: Rect) -> Option<CaptureControl<Cap, CapErr>> {
+fn start_capture(hwnd: HWND, rect: Rect, fps: u32) -> Option<CaptureControl<Cap, CapErr>> {
     let settings = CaptureSettings::new(
         Monitor::primary().ok()?,
         CursorCaptureSettings::WithoutCursor,
         DrawBorderSettings::WithoutBorder,
         SecondaryWindowSettings::Default,
-        MinimumUpdateIntervalSettings::Custom(Duration::from_millis(66)),
+        MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1000 / fps.max(1) as u64)),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
         (rect, hwnd.0 as isize),

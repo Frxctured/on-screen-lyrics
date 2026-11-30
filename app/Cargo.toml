@@ -3,6 +3,11 @@ name = "app"
 version = "0.1.0"
 edition = "2024"
 
+# The overlay; the settings app starts it and the Run key autostarts it by this name.
+[[bin]]
+name = "OnScreenLyrics"
+path = "src/main.rs"
+
 [dependencies]
 lyrics-core = { version = "0.1.0", path = "../core" }
 serde = { version = "1.0.229", features = ["derive"] }

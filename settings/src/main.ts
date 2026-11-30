@@ -251,6 +251,7 @@ function glassRows(): Node[] {
     dep(sliderRow("At the edges", "0 hides the edges. The same value as behind the text shows them.", "blur.glass_outside", 0, 80, 1, "px")),
     dep(sliderRow("Fade distance", undefined, "blur.glass_feather", 10, 100, 5, "%", 100)),
     dep(sliderRow("Padding", "Extra space around the text that the blur covers.", "blur.glass_padding", 0, 120, 2, "px")),
+    dep(sliderRow("Update rate", "How often the blur follows what moves behind it. Lower uses less CPU.", "glass_fps", 5, 30, 1, "fps")),
   ];
 }
 
