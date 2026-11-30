@@ -12,6 +12,8 @@ const SPICY_KEY: &str = env!("SL_PK");
 /// Spicy Lyrics terms: stored responses must be refetched or dropped within 30 days. "No lyrics" uses the same age
 /// so songs that get lyrics later are found again.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// LRCLIB lyrics are cached after Spicy Lyrics had none; Spicy is asked again after this in case it has them by then.
+const LRCLIB_RETRY: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Cache file tags. `lrc::parse` ignores them because they are not timestamps.
 const CREDIT_TAG: &str = "[osl-credit:";
 const LINK_TAG: &str = "[osl-link:";
@@ -231,19 +233,31 @@ fn parse(src: &str) -> Found {
     Found { lines: lrc::parse(src), credit, links }
 }
 
+/// Whether a cache entry is due for a new lookup, and whether it may still be shown when that lookup fails.
+/// Spicy Lyrics results and "no lyrics" expire (Spicy terms) and are never shown stale. LRCLIB lyrics may be kept for
+/// good, but Spicy is asked again now and then while it is enabled.
+fn cache_state(s: &str, age: Option<Duration>, spicy_on: bool) -> (bool, bool) {
+    let lrclib = !(s.is_empty() || s.contains(CREDIT_TAG));
+    let max = if !lrclib { MAX_AGE } else if spicy_on { LRCLIB_RETRY } else { Duration::MAX };
+    (age.is_none_or(|a| a >= max), lrclib)
+}
+
 /// Cached lookup. An empty cache file means no source had synced lyrics.
 pub fn fetch(t: &Track) -> Found {
     let cache = cache_file(t);
+    let mut stale = None;
     if let Some(p) = &cache {
-        let fresh = std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|m| SystemTime::now().duration_since(m).unwrap_or_default() < MAX_AGE);
+        let age = std::fs::metadata(p).and_then(|m| m.modified()).ok().map(|m| SystemTime::now().duration_since(m).unwrap_or_default());
         if let Ok(s) = std::fs::read_to_string(p) {
-            // LRCLIB lyrics never expire; Spicy Lyrics results and "no lyrics" do.
-            if fresh || !(s.is_empty() || s.contains(CREDIT_TAG)) {
-                return parse(&s);
+            match cache_state(&s, age, !SPICY_KEY.is_empty()) {
+                (false, _) => return parse(&s),
+                (true, true) => stale = Some(s),
+                (true, false) => {}
             }
         }
     }
-    let Some((text, keep)) = pick(spicy(t), || lrclib(t)) else { return Found::default() }; // retry next time the song plays
+    // Temporary failure: show the old LRCLIB lyrics if there are any, and retry next time the song plays.
+    let Some((text, keep)) = pick(spicy(t), || lrclib(t)) else { return stale.map(|s| parse(&s)).unwrap_or_default() };
     if let (Some(p), true) = (cache, keep) {
         let _ = std::fs::write(p, &text);
     }
@@ -332,6 +346,20 @@ mod tests {
         assert_eq!(pick(Err(()), lrc), r("C", false));
         assert_eq!(pick(Err(()), none), None);
         assert_eq!(pick(Err(()), err), None);
+    }
+
+    #[test]
+    fn cache_expiry() {
+        let day = |d: u64| Some(Duration::from_secs(d * 24 * 3600));
+        let spicy = format!("{CREDIT_TAG}x]\n[00:01.00]a");
+        let lrclib = "[00:01.00]a";
+        assert_eq!(cache_state(lrclib, day(6), true), (false, true));
+        assert_eq!(cache_state(lrclib, day(8), true), (true, true)); // ask Spicy again, keep LRCLIB as fallback
+        assert_eq!(cache_state(lrclib, day(9999), false), (false, true)); // no Spicy key: nothing new to find
+        assert_eq!(cache_state(&spicy, day(29), true), (false, false));
+        assert_eq!(cache_state(&spicy, day(31), true), (true, false)); // never shown stale
+        assert_eq!(cache_state("", day(31), true), (true, false));
+        assert_eq!(cache_state(lrclib, None, true), (true, true));
     }
 
     #[test]

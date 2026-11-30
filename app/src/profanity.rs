@@ -107,6 +107,12 @@ mod tests {
     }
 
     #[test]
+    fn harmless_words_not_masked() {
+        assert_eq!(mask("Arsenal arsenic prickly prick cock back the pistol", First), "Arsenal arsenic prickly prick cock back the pistol");
+        assert_eq!(mask("arse arses arseholes cocksucker", First), "a*** a**** a******** c*********");
+    }
+
+    #[test]
     fn non_ascii_safe() {
         assert_eq!(mask("Scheiße fuck", First), "Scheiße f***");
     }

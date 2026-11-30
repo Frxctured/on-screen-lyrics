@@ -20,7 +20,8 @@ New settings live in `core/src/lib.rs` and get controls in `settings/src/main.ts
 - Every new setting has a serde default and is clamped/validated in `Settings::sanitize`; old `settings.json` must load.
 - Defaults reproduce today's look: `align` center, `second_voice_color` empty, `glow_opacity` 0, `profanity` off.
 - One new song costs at most 2 Spicy requests; cached songs none; no Spicy request while `SPICY_BLOCKED_UNTIL` holds.
-- Spicy results and "no lyrics" expire after 30 days (`MAX_AGE`); LRCLIB results never expire.
+- Spicy results and "no lyrics" expire after 30 days (`MAX_AGE`). LRCLIB results are looked up again after 7 days
+  (`LRCLIB_RETRY`) while a Spicy key is built in, and still shown if that lookup fails; without a key they never expire.
 - Idle and line-only playback must not render per frame; only current word-synced lines cause per-frame redraws.
 - Outline keeps skipping colour-font (emoji) glyph runs. Respect `client_animations()` (no motion when off).
 - Commits as the existing git identity; never commit `examples_priv/` or `.env`.
@@ -54,12 +55,12 @@ New settings live in `core/src/lib.rs` and get controls in `settings/src/main.ts
 - [ ] **Step 1: Write failing tests** in the existing `tests` module:
   - `new_fields_default_to_todays_look`: `Settings::default()` has `align == Align::Center`, all three group aligns Center, `style.second_voice_color == ""`, `style.glow_opacity == 0.0`, `profanity == Profanity::Off`, `show_background`, `highlight == Highlight::Word`.
   - `sanitize_new_fields`: `second_voice_color = "nope"` → `""`; `"#12ab34"` kept; `glow_color = "x"` → `"#FFFFFF"`; `wipe_softness = 1e9` → `40.0`; `glow_size = -1.0` → `0.0`; `glow_opacity = f32::NAN` → `0.0`.
-  - `presets_keep_alignment_and_filter`: base with `align = Right`, `align_after = Left`, `show_advanced = true`, `profanity = First`, `highlight = Line`, `show_background = false`; every preset keeps all six. Extend `every_preset_is_valid_and_keeps_non_look_settings` rather than duplicating its loop.
+  - `presets_keep_alignment_and_filter`: base with `align = Right`, `align_after = Left`, `show_advanced = true`, `profanity = First`, `highlight = Line`, `show_background = false`; every preset keeps all six, plus `second_voice_color`, `wipe_softness`, `glow_color`, `glow_size` and `glow_opacity`. Extend `every_preset_is_valid_and_keeps_non_look_settings` rather than duplicating its loop.
   - `background_room_in_window`: `window_rect(1920,1200).h` with `show_background = true` is greater than with `false`.
   - `old_json_loads`: `serde_json::from_str::<Settings>(r#"{"style":{"active_color":"#FF0000"}}"#)` ok and new fields equal defaults.
   - `align_mirror`: `Left.mirrored() == Right`, `Center.mirrored() == Center`.
 - [ ] **Step 2: Run** `cargo test -p lyrics-core` → FAIL (types missing).
-- [ ] **Step 3: Implement.** Clamps: `wipe_softness` 0..40, `glow_size` 0..40, `glow_opacity` 0..1. `second_voice_color` valid hex or `""`. `with_preset` keeps the six non-style fields (they are outside `Style`, so `..self.clone()` already does; only verify). `window_rect`: current-line rows become `2 * row(active_size)` (two overlapping current lines), and when `show_background` add `(lines + 2) * (inactive_size * BG_SCALE * 1.4 + GAP)`; keep the existing comment style explaining the terms.
+- [ ] **Step 3: Implement.** Clamps: `wipe_softness` 0..40, `glow_size` 0..40, `glow_opacity` 0..1. `second_voice_color` valid hex or `""`. `with_preset` keeps the six non-style fields (they are outside `Style`, so `..self.clone()` already does) and copies the five style fields above from the current style. Choice fields (`Align`, `Highlight`, `Profanity`, `Anchor`, `Unit`) use `deserialize_with = "or_default"`, so an unknown value resets only that field (test `bad_choice_resets_only_that_setting`). `window_rect`: current-line rows become `2 * row(active_size)` (two overlapping current lines), and when `show_background` add `(lines + 2) * (inactive_size * BG_SCALE * 1.4 + GAP)`; keep the existing comment style explaining the terms.
 - [ ] **Step 4: Run** `cargo test -p lyrics-core` → PASS, and `cargo test -p app` still compiles/passes.
 - [ ] **Step 5: Commit** `feat(core): settings for alignment, duets, word fill, glow, profanity filter`.
 
@@ -74,7 +75,8 @@ New settings live in `core/src/lib.rs` and get controls in `settings/src/main.ts
   - `pub struct Line { pub t_ms: i64, pub text: String, pub syls: Vec<Syl>, pub second: bool, pub bg: Vec<Syl> }` (derive `Default`).
   - `impl Line { pub fn bg_text(&self) -> String; pub fn end_ms(&self) -> Option<i64> /* max end over syls and bg, None if no syls and no bg */ }`
   - `pub struct Shown { pub idx: usize, pub line: Line, pub active: bool }` (derive `Clone, PartialEq, Debug`).
-  - `pub fn active(lines: &[Line], pos_ms: i64) -> Vec<usize>`: the `current_index` line, plus every word-synced line with `t_ms <= pos < end_ms`. Sorted, deduplicated.
+  - `pub fn active(lines: &[Line], pos_ms: i64) -> Vec<usize>`: the `current_index` line, plus the line right before it while `pos < end_ms`. At most two, sorted; an earlier line is never kept, so a bad end time cannot stretch the window.
+  - `pub fn without_background(lines: &[Line]) -> Vec<Line>`: `main.rs` applies it before `active` when `show_background` is off, so background-only lines follow the empty-line rule.
   - `pub fn window(lines: &[Line], active: &[usize], before: usize, after: usize) -> Vec<Shown>`: range `min(active)-before ..= max(active)+after`; with no active line, the first `after+1` lines. Empty-text line: kept when it has `bg`; else "♪" when active, dropped otherwise (today's rule).
   - `current_index` stays as is.
 - Cache text format (pinned here so Task 3 writes what this parses):
@@ -89,7 +91,8 @@ New settings live in `core/src/lib.rs` and get controls in `settings/src/main.ts
   - `background_attaches_and_bg_only_line_kept`: `"[00:03.57]\n[osl-bg]<00:03.57>Ooh, <00:04.75>ooh<00:06.09>"` → one line, text `""`, `bg_text() == "Ooh, ooh"`; `window(&l, &[0], 1, 1)` keeps it with its text `""` (no "♪").
   - `overlapping_lines_both_active`: line A syls 1000..3000, line B syls 2000..4000 → `active(&l, 2500) == [0,1]`, `active(&l, 3500) == [1]`; line-only lyrics `active` equals `current_index` as a one-element vec.
   - `gap_keeps_last_line_lit`: line A ends 2000, B starts 5000 → `active(&l, 3000) == [0]`.
-  - `malformed_stamps_do_not_panic`: `"[00:01.00]<00:0x.00>a<>b<00:02"` and `"[osl-bg]<99:99.99>"` alone parse without panic (result content unspecified beyond not panicking).
+  - `malformed_stamps_do_not_panic`: `"[00:01.00]<00:0x.00>a<>b<00:02"` and `"[osl-bg]<99:99.99>"` alone parse without panic (result content unspecified beyond not panicking); `stamp` returns `None` for a multi-byte char in the fraction and for values that overflow `i64`.
+  - `far_off_running_line_does_not_stay_current` and `hidden_background_lines_follow_empty_rule`.
 - [ ] **Step 2: Run** `cargo test -p app lrc` → FAIL.
 - [ ] **Step 3: Implement** in `lrc.rs`, reusing `stamp()` for `<..>` contents. Update callers in `main.rs` (`refresh`, `SAMPLE` construction with `..Default::default()`) and `gfx.rs` (`set_lines(Vec<Shown>)`, `Gfx::lines: Vec<Shown>`, `LineView` compares `line`, not `text`) so the crate builds; rendering keeps using `line.text` until Task 5.
 - [ ] **Step 4: Run** `cargo test -p app` → PASS; `cargo build -p app` OK.
@@ -127,7 +130,7 @@ New settings live in `core/src/lib.rs` and get controls in `settings/src/main.ts
   - `spicy_line_type_reads_side`: `Type: "Line"` item with `OppositeAligned: true` → `second == true`, `word_synced == false`.
   - `pick_table`: one assert per table row above (closures return the row's LRCLIB value; the "not asked" row uses a closure that panics).
 - [ ] **Step 2: Run** `cargo test -p app lyrics` → FAIL.
-- [ ] **Step 3: Implement.** Syllable end stamp: write a gap (`<end><nextstart>`) only when `next.start - end >= 10 ms`. `Background` entries: concatenate all entries' syllables. Cache dir becomes `cache2`; on first `cache_file` call remove the old `cache` dir with `remove_dir_all` (ignore errors). Keep the existing expiry rule (credit tag = Spicy).
+- [ ] **Step 3: Implement.** Syllable end stamp: write a gap (`<end><nextstart>`) only when `next.start - end >= 10 ms`. `Background` entries: concatenate all entries' syllables. Cache dir becomes `cache2`; on first `cache_file` call remove the old `cache` dir with `remove_dir_all` (ignore errors). Credit tag = Spicy for the expiry rule; `cache_state` decides expiry and stale fallback (test `cache_expiry`).
 - [ ] **Step 4: Run** `cargo test -p app` → PASS.
 - [ ] **Step 5: Manual check:** `cargo run -p app --bin fake_player -- "Lady Gaga" "Die With A Smile" "Die With A Smile" 252 0` with the overlay running; with `LY_DEBUG=1`, the new file in `%LOCALAPPDATA%\OnScreenLyrics\cache2` contains `<` stamps, `[osl-v2]` and `[osl-bg]`.
 - [ ] **Step 6: Commit** `feat(lyrics): prefer Spicy word-synced lyrics, keep syllables, duets and background vocals`.
@@ -148,7 +151,7 @@ New settings live in `core/src/lib.rs` and get controls in `settings/src/main.ts
   - `mask_line_keeps_syllable_lengths`: line with syls `"fu"`,`"cking "`,`"hell"` → syl texts `"f*"`,`"****g "` (FirstLast) etc., char counts equal to input per syllable, and `text` equals the concatenation.
   - `non_ascii_safe`: `mask("Scheiße fuck", First)` does not panic and keeps `"Scheiße"`.
 - [ ] **Step 2: Run** `cargo test -p app profanity` → FAIL.
-- [ ] **Step 3: Implement.** Word = maximal run of `char::is_alphanumeric` or `'`; match lowercase against exact entries or `stem*` prefix entries. File header (in `#` comments) explains the format. Initial list: common English profanity (builder's choice). In `refresh`, apply `mask_line` to each `Shown.line` when `settings.profanity != Off`.
+- [ ] **Step 3: Implement.** Word = maximal run of `char::is_alphanumeric`; match lowercase against exact entries or `stem*` prefix entries. File header (in `#` comments) explains the format. Initial list: common English profanity (builder's choice). In `refresh`, apply `mask_line` to each `Shown.line` when `settings.profanity != Off`.
 - [ ] **Step 4: Run** `cargo test -p app` → PASS.
 - [ ] **Step 5: Commit** `feat: optional profanity filter with an editable word list`.
 
@@ -207,7 +210,7 @@ New settings live in `core/src/lib.rs` and get controls in `settings/src/main.ts
 - Consumes: all Task 1 field names.
 
 - [ ] **Step 1: Implement UI** with existing helpers (`segRow`, `switchRow`, `colorRow`, `sliderRow`):
-  - Position page: `segRow` "Alignment" (Left/Centre/Right) setting `align` and, unless `show_advanced`, all three group aligns; `switchRow` "Show advanced options" (rerender); when on, three `segRow`s "Lines before / Current line / Lines after".
+  - Position page: `segRow` "Alignment" (Left/Centre/Right) setting `align` and, unless `show_advanced`, all three group aligns; `switchRow` "Show advanced options" (rerender); when on, three `segRow`s "Align lines before / Align current line / Align lines after" (the Text page already uses "Lines before" / "Lines after" for line counts).
   - Text page, Color group: "Second voice" colour with a reset button that sets `""` (picker shows `active_color` while empty). New "Lyrics" group: `segRow` "Highlight" (Word by word / Whole line), `sliderRow` "Wipe softness" 0..40 px, `switchRow` "Show background vocals".
   - Effects page: "Glow" group: colour, "Strength" 0..100 % (`glow_opacity`, scale 100), "Size" 0..40 px.
   - General page: `segRow` "Profanity filter" (Off / f*** / f**k) with help "Masks swear words from a built-in list."

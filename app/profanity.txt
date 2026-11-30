@@ -4,7 +4,9 @@
 # - An entry matches whole words only: "ass" masks "ass" but not "class".
 # - A trailing * also matches longer words that start with it: "fuck*" masks "fucking" and "fucked".
 # - Keep the list sorted to make reviews easy. Any language is welcome.
-arse*
+arse
+arsehole*
+arses
 ass
 asses
 asshole*
@@ -12,8 +14,6 @@ bastard*
 bitch*
 bollock*
 bullshit*
-cock
-cocks
 cocksucker*
 cunt*
 damn
@@ -32,7 +32,6 @@ nigga*
 nigger*
 piss
 pissed
-prick*
 pussy
 pussies
 shit*

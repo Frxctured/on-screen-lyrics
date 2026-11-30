@@ -98,7 +98,8 @@ fn dlog(msg: &str) {
 
 /// Playback position the lyrics follow, sync offset included.
 fn now_ms(ui: &Ui) -> i64 {
-    if ui.preview_until.is_some() {
+    // Same check as `refresh`, so an expired preview's clock never drives real lyrics.
+    if ui.preview_until.is_some_and(|t| t > Instant::now()) {
         // The preview's sample line is sung over 2.1 s; the rest of each 3 s loop shows it fully lit.
         static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
         return START.elapsed().as_millis() as i64 % 3000;
@@ -195,8 +196,11 @@ fn refresh(ui: &mut Ui) {
         let s = SHARED.lock().unwrap();
         match (&s.lyrics, s.playing) {
             (Lyrics::Found(f), true) if !ui.paused => {
-                let active = lrc::active(&f.lines, s.pos_ms() + ui.settings.sync_offset_ms as i64);
-                (lrc::window(&f.lines, &active, before, after), true, Some(f.clone()))
+                // Hidden background vocals must not keep a line lit or leave a blank line behind.
+                let hidden;
+                let all = if ui.settings.show_background { &f.lines } else { hidden = lrc::without_background(&f.lines); &hidden };
+                let active = lrc::active(all, s.pos_ms() + ui.settings.sync_offset_ms as i64);
+                (lrc::window(all, &active, before, after), true, Some(f.clone()))
             }
             _ => (Vec::new(), false, None),
         }

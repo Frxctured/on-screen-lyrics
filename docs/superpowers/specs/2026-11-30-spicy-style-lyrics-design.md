@@ -37,7 +37,8 @@ Reference recordings (not committed): `examples_priv/line-by-line.mp4`, `example
 - Renderer is Direct2D/DirectWrite in `app/src/gfx.rs`; it pre-draws lines into bitmaps while animating to keep CPU low.
   Respect the Windows "Animation effects" switch (`client_animations`) as today.
 - Settings come from a file and another process: every new field must be clamped/validated in `Settings::sanitize`
-  and have a serde default so old `settings.json` files still load.
+  and have a serde default so old `settings.json` files still load. An unknown value in a choice setting (alignment,
+  highlight, profanity, anchor, unit) resets only that setting to its default, not the whole file.
 - Spicy Lyrics terms: stored responses are refetched or dropped within 30 days (already enforced via `MAX_AGE`).
 - Outline must keep skipping colour-font (emoji) glyph runs.
 - Observed Spicy rate limit: `ratelimit-limit: 30` per window.
@@ -94,10 +95,14 @@ Build in this order; each part is usable on its own.
 - Cache invalidation (my call): because LRCLIB cache entries never expire, songs cached from LRCLIB would never get
   Spicy word timings. Use a new cache directory (`cache2`) so every song is looked up once more under the new order.
   The old `cache` directory can be deleted by the app on start.
+- LRCLIB retry (user decision): while a Spicy key is built in, a cached LRCLIB result is looked up again after 7 days
+  (`LRCLIB_RETRY`), in case Spicy has word timings by then. If that lookup fails, the old LRCLIB lyrics are still
+  shown. Without a key, LRCLIB results never expire.
 
 ### 2. Alignment and duets
 
-- New settings (kept across presets, like position — my call):
+- New settings (kept across presets, like position — my call; presets also keep `second_voice_color`,
+  `wipe_softness` and the glow settings, which are the user's own choices — user decision):
   - `align`: `left | center | right`, default `center`.
   - `align_before`, `align_current`, `align_after`: same values. In normal mode the UI keeps all three equal to `align`;
     with **Show advanced options** on, the three are shown separately.
@@ -112,11 +117,11 @@ Build in this order; each part is usable on its own.
 
 ### 3. Word fill and glow
 
-- Overlapping lines (user decision): several lines can be current at once, like Spicy. A word-synced line is current
-  from its first syllable start to its last syllable end (background included); every current line is full size and
+- Overlapping lines (user decision): up to two lines can be current at once, like Spicy: the last started line, plus
+  the line right before it while its syllables (background included) still run. Every current line is full size and
   keeps wiping; the scroll follows the newest current line. Between lines, the last started line stays lit until the
-  next starts, as today. Line-only lyrics keep exactly one current line. `window_rect` reserves room for 2 current
-  lines (my call; a third overlapping one shrinks like long lines do).
+  next starts, as today. Line-only lyrics keep exactly one current line. `window_rect` reserves room for those 2
+  current lines. An earlier line is never kept current, so a bad end time cannot stretch the window.
 - Only for lines with syllable timings; others highlight as a whole line, as today.
 - New settings:
   - `highlight`: `word | line`, default `word`. `line` forces today's behaviour even when syllables exist.
@@ -136,7 +141,9 @@ Build in this order; each part is usable on its own.
 - Drawn directly under their main line, same side/alignment, at `inactive_size * 0.8`, with their own word fill.
 - Dimmer than the main line: `inactive_opacity` while not sung, ~70 % of `active_opacity` while sung.
 - `show_background`: bool, default true.
-- Background-only lines show just the small line, never "♪".
+- Background-only lines show just the small line, never "♪". With `show_background` off, background vocals are
+  removed before the current lines are picked, so such a line follows the empty-line rule ("♪" while current, else
+  dropped) and hidden vocals never keep a line lit.
 - `Settings::window_rect` must reserve room for background lines.
 
 ### 5. Profanity filter
@@ -144,8 +151,10 @@ Build in this order; each part is usable on its own.
 - Word list: `app/profanity.txt`, one entry per line, `#` comments, compiled in with `include_str!`. A trailing `*`
   matches stems (`fuck*` covers "fucking"). The file header explains the format; a README section says "edit this file
   and open a PR".
-- Matching: whole words, case-insensitive, punctuation ignored at word edges.
-- Setting `profanity`: `off | first | first_last`, default `off`. `first` -> `f***`, `first_last` -> `f**k`. Mask keeps
+- Matching: whole words, case-insensitive, punctuation ignored at word edges. Words with a common harmless meaning in
+  lyrics stay off the list or are listed only in clear-cut forms (no `cock`, no `prick*`; `arse` instead of `arse*`,
+  which masked "Arsenal") — user decision.
+- Setting `profanity`: `off | first | first-last`, default `off`. `first` -> `f***`, `first-last` -> `f**k`. Mask keeps
   the word length so syllable wipes still line up.
 - Applied at display time, not in the cache, so toggling is instant.
 - Test: the real list parses (no empty entries, `*` only at the end), and masking examples including "class" not

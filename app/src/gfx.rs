@@ -146,6 +146,12 @@ fn sung_range(syls: &[Syl], lead: usize, pos_ms: i64) -> (u32, Option<(u32, u32,
     (full, None)
 }
 
+/// Room around a pre-drawn line for its outline. Whole pixels, so a bitmap drawn at a rounded position lands on the
+/// pixel grid and stays as sharp as text.
+fn margin(s: &Settings) -> f32 {
+    (s.style.outline_active.max(s.style.outline_inactive) + 2.0).ceil()
+}
+
 fn dwrite_align(a: Align) -> DWRITE_TEXT_ALIGNMENT {
     match a {
         Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -245,9 +251,10 @@ pub struct Gfx {
     lines: Vec<Shown>,
     /// Lines on screen by lyric index, including ones fading out.
     views: BTreeMap<usize, LineView>,
-    /// Attribution drawn small under the lyrics: layout, height, and its y eased like a line (from, to).
+    /// Attribution drawn small under the lyrics: layout, height, its y eased like a line (from, to), and its pre-drawn
+    /// look, so frames that only move the wipe do not re-rasterise it.
     credit: Option<String>,
-    credit_view: Option<(IDWriteTextLayout, f32, [f32; 2])>,
+    credit_view: Option<(IDWriteTextLayout, f32, [f32; 2], Option<ID2D1Bitmap1>)>,
     /// Lines or credit changed: positions are recomputed on the next render.
     pending: bool,
     /// Text formats or size changed: every layout is rebuilt and nothing animates.
@@ -711,8 +718,8 @@ impl Gfx {
             }
             self.views = views;
             let credit_y = top + y + CREDIT_GAP;
-            let prev = self.credit_view.as_ref().map(|(_, _, f)| lerp(f[0], f[1], p));
-            self.credit_view = credit.map(|(l, ch)| (l, ch, [prev.filter(|_| motion).unwrap_or(credit_y), credit_y]));
+            let prev = self.credit_view.as_ref().map(|(_, _, f, _)| lerp(f[0], f[1], p));
+            self.credit_view = credit.map(|(l, ch)| (l, ch, [prev.filter(|_| motion).unwrap_or(credit_y), credit_y], None));
             self.anim_at = Instant::now();
             self.animating = motion;
             self.text_dirty = true;
@@ -737,7 +744,7 @@ impl Gfx {
 
     /// Room around a pre-drawn line for its outline.
     fn margin(&self) -> f32 {
-        self.s.style.outline_active.max(self.s.style.outline_inactive) + 2.0
+        margin(&self.s)
     }
 
     /// Pre-draws a line in the small (other lines) and big (current line) look. Call outside BeginDraw.
@@ -840,13 +847,18 @@ impl Gfx {
             let lead = cat.encode_utf16().count() - cat.trim_start().encode_utf16().count();
             let (full, partial) = sung_range(syls, lead, self.pos_ms);
             let total = cat.trim().encode_utf16().count() as u32;
+            if full == 0 && partial.is_none() {
+                return Ok(()); // nothing sung yet: the soft edge would light the first letter early
+            }
             // The sung point as (text position, x in layout coordinates).
             let edge = match partial {
                 Some((start, len, f)) => {
-                    let mut hits = [DWRITE_HIT_TEST_METRICS::default(); 8];
+                    let len = len.max(1);
                     let mut n = 0;
-                    layout.HitTestTextRange(start, len.max(1), 0.0, 0.0, Some(&mut hits), &mut n)?;
-                    let hits = &hits[..(n as usize).min(8)];
+                    let _ = layout.HitTestTextRange(start, len, 0.0, 0.0, None, &mut n); // asks for the box count
+                    let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); n as usize];
+                    layout.HitTestTextRange(start, len, 0.0, 0.0, Some(&mut hits), &mut n)?;
+                    let hits = &hits[..(n as usize).min(hits.len())];
                     let mut left = f * hits.iter().map(|h| h.width).sum::<f32>();
                     let mut at = None;
                     for h in hits {
@@ -888,7 +900,10 @@ impl Gfx {
                     self.wipe.SetStartPoint(Vector2 { X: bx + x - soft / 2.0, Y: 0.0 });
                     self.wipe.SetEndPoint(Vector2 { X: bx + x + soft / 2.0, Y: 0.0 });
                     self.ctx.SetTransform(&m);
-                    self.ctx.PushLayer(&layer_params(self.w as f32, self.h as f32, 1.0, Some(self.wipe.cast::<ID2D1Brush>()?)), None);
+                    let mut lp = layer_params(self.w as f32, self.h as f32, 1.0, Some(self.wipe.cast::<ID2D1Brush>()?));
+                    // Unbounded (D2D's InfiniteRect): bounds at the layout box would cut the outline above row 0.
+                    lp.contentBounds = D2D_RECT_F { left: -f32::MAX, top: -f32::MAX, right: f32::MAX, bottom: f32::MAX };
+                    self.ctx.PushLayer(&lp, None);
                     self.draw_bmp(b, m, alpha, Some(clip));
                     self.ctx.SetTransform(&m);
                     self.ctx.PopLayer();
@@ -962,7 +977,7 @@ impl Gfx {
                 top = top.min(c[0]);
                 bottom = bottom.max(c[0] + lerp(v.hs, v.hb, c[1]) + v.bg_extra());
             }
-            let credit_y = self.credit_view.as_ref().map(|(_, ch, y)| (lerp(y[0], y[1], p), *ch));
+            let credit_y = self.credit_view.as_ref().map(|(_, ch, y, _)| (lerp(y[0], y[1], p), *ch));
             if let Some((cy, ch)) = credit_y {
                 top = top.min(cy);
                 bottom = bottom.max(cy + ch);
@@ -986,6 +1001,13 @@ impl Gfx {
                     let b = self.look_bitmap(&bg.layout, bg.h, st.outline_active, self.fill_for(v.second, true), v.align)?;
                     self.views.get_mut(&k).unwrap().bg.as_mut().unwrap().bmp = Some(b);
                 }
+                if let Some((layout, ch, _, None)) = &self.credit_view {
+                    let b = self.look_bitmap(layout, *ch, st.outline_inactive.min(1.0), hex_color(&st.inactive_color, 0.75), Align::Center)?;
+                    self.credit_view.as_mut().unwrap().3 = Some(b);
+                }
+                // The credit gets the shadow with the lit text, as it always had; with a glow it goes with the unsung
+                // text instead, so it does not glow.
+                let credit_pass = if st.glow_opacity > 0.0 { Pass::Unsung } else { Pass::Act };
                 // The unsung part is drawn inside the current-line layer, so this ratio gives it the other-lines opacity.
                 let unsung_alpha = if st.active_opacity > 0.0 { (st.inactive_opacity / st.active_opacity).min(1.0) } else { 0.0 };
                 let passes = [(&self.r.inact, Pass::Inact, st.outline_inactive), (&self.r.unsung, Pass::Unsung, st.outline_active), (&self.r.act, Pass::Act, st.outline_active)];
@@ -1035,10 +1057,10 @@ impl Gfx {
                             _ => self.draw_layout(layout, m, alpha, outline, self.fill_for(v.second, act_look), outline_color, v.align)?,
                         }
                     }
-                    // The credit goes with the unsung text: no line blur to make it unreadable, and no glow.
-                    if let (Pass::Unsung, Some((layout, _, _)), Some((cy, _))) = (pass, &self.credit_view, credit_y) {
-                        let fill = hex_color(&st.inactive_color, 0.75);
-                        self.draw_layout(layout, Matrix3x2::translation(0.0, cy), 1.0, st.outline_inactive.min(1.0), fill, outline_color, Align::Center)?;
+                    // Never in the other-lines pass: its blur would make the credit unreadable.
+                    if let (true, Some((_, _, _, Some(b))), Some((cy, _))) = (pass == credit_pass, &self.credit_view, credit_y) {
+                        let cy = if self.animating { cy } else { cy.round() };
+                        self.draw_bmp(b, Matrix3x2::translation(0.0, cy), 1.0, None);
                     }
                     ctx.EndDraw(None, None)?;
                 }
@@ -1143,6 +1165,15 @@ mod tests {
         let z = crate::lrc::Syl { start_ms: 1000, end_ms: 1000, text: "a".into() };
         assert_eq!(sung_fraction(&z, 1000), 1.0);
         assert_eq!(sung_fraction(&z, 999), 0.0);
+    }
+
+    #[test]
+    fn bitmap_margin_is_whole_pixels() {
+        let mut s = Settings::default();
+        assert_eq!(margin(&s), 4.0); // default outline 1.5 used to give 3.5 and a half-pixel blur
+        s.style.outline_active = 0.0;
+        s.style.outline_inactive = 2.5;
+        assert_eq!(margin(&s), 5.0);
     }
 
     #[test]

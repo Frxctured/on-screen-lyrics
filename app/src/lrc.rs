@@ -116,9 +116,9 @@ fn stamp(s: &str) -> Option<i64> {
         0 => 0,
         1 => frac.parse::<i64>().ok()? * 100,
         2 => frac.parse::<i64>().ok()? * 10,
-        _ => frac[..3].parse::<i64>().ok()?,
+        _ => frac.get(..3)?.parse::<i64>().ok()?, // `get`: a hand-edited cache may put a multi-byte char here
     };
-    Some(m * 60_000 + sec * 1000 + ms)
+    m.checked_mul(60_000)?.checked_add(sec.checked_mul(1000)?)?.checked_add(ms)
 }
 
 /// Index of the last line whose start is <= `pos_ms`, or `None` before the first line.
@@ -126,18 +126,19 @@ pub fn current_index(lines: &[Line], pos_ms: i64) -> Option<usize> {
     lines.partition_point(|l| l.t_ms <= pos_ms).checked_sub(1)
 }
 
-/// The lines being sung, in lyric order: the last started line (it stays lit until the next one starts), plus every
-/// word-synced line whose syllables are still running, so overlapping lines are current together.
+/// The lines being sung, in lyric order: the last started line (it stays lit until the next one starts), plus the
+/// line before it while its syllables still run, so overlapping lines are current together. At most two, as
+/// `Settings::window_rect` reserves room for; a far-off line with a bad end time cannot stretch the window.
 pub fn active(lines: &[Line], pos_ms: i64) -> Vec<usize> {
-    let cur = current_index(lines, pos_ms);
-    let started = cur.map_or(0, |i| i + 1);
-    let mut v: Vec<usize> = (0..started).filter(|&i| lines[i].end_ms().is_some_and(|e| pos_ms < e)).collect();
-    if let Some(i) = cur {
-        if v.last() != Some(&i) {
-            v.push(i);
-        }
-    }
-    v
+    let Some(cur) = current_index(lines, pos_ms) else { return Vec::new() };
+    let prev = cur.checked_sub(1).filter(|&i| lines[i].end_ms().is_some_and(|e| pos_ms < e));
+    prev.into_iter().chain([cur]).collect()
+}
+
+/// The lines with their background vocals removed, for when those are hidden: a line with only background vocals is
+/// then empty and follows the empty-line rule of `window`.
+pub fn without_background(lines: &[Line]) -> Vec<Line> {
+    lines.iter().map(|l| Line { bg: Vec::new(), ..l.clone() }).collect()
 }
 
 /// The lines to show: `before` lines above the first active one and `after` below the last.
@@ -263,5 +264,28 @@ mod tests {
         let _ = parse("[00:01.00]<00:0x.00>a<>b<00:02");
         let _ = parse("[osl-bg]<99:99.99>");
         let _ = parse("[00:01.00][osl-v2]<00:01.00>");
+        assert_eq!(stamp("00:01.a€"), None);
+        assert_eq!(stamp("00:01.€"), None);
+        assert_eq!(stamp("99999999999999999:00"), None);
+        assert_eq!(stamp("00:9223372036854775807"), None);
+        let _ = parse("[00:01.a€]x\n[00:01.00]<00:01.a€>a<00:02.00>\n[99999999999999999:00]y");
+    }
+
+    #[test]
+    fn far_off_running_line_does_not_stay_current() {
+        // Line 0 claims to run for an hour; only the line right before the current one may stay lit with it.
+        let l = parse("[00:01.00]<00:01.00>a<59:00.00>\n[00:02.00]b\n[00:03.00]c\n[00:04.00]d");
+        assert_eq!(active(&l, 1500), vec![0]);
+        assert_eq!(active(&l, 2500), vec![0, 1]);
+        assert_eq!(active(&l, 4500), vec![3]);
+        assert_eq!(shown(&window(&l, &active(&l, 4500), 1, 1)), vec![(2, "c", false), (3, "d", true)]);
+    }
+
+    #[test]
+    fn hidden_background_lines_follow_empty_rule() {
+        let l = without_background(&parse("[00:01.00]a\n[00:03.57]\n[osl-bg]<00:03.57>Ooh, <00:04.75>ooh<00:06.09>\n[00:07.00]b"));
+        assert!(l.iter().all(|x| x.bg.is_empty()));
+        assert_eq!(shown(&window(&l, &active(&l, 1500), 0, 2)), vec![(0, "a", true), (2, "b", false)]);
+        assert_eq!(shown(&window(&l, &active(&l, 4000), 0, 2)), vec![(1, "♪", true), (2, "b", false)]);
     }
 }

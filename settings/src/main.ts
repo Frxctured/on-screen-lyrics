@@ -191,9 +191,9 @@ function alignRows(): Node[] {
   ];
   if (S.show_advanced) {
     rows.push(
-      segRow("Lines before", undefined, ALIGNS, () => S.align_before, (v) => { S.align_before = v; }),
-      segRow("Current line", undefined, ALIGNS, () => S.align_current, (v) => { S.align_current = v; }),
-      segRow("Lines after", undefined, ALIGNS, () => S.align_after, (v) => { S.align_after = v; }),
+      segRow("Align lines before", undefined, ALIGNS, () => S.align_before, (v) => { S.align_before = v; }),
+      segRow("Align current line", undefined, ALIGNS, () => S.align_current, (v) => { S.align_current = v; }),
+      segRow("Align lines after", undefined, ALIGNS, () => S.align_after, (v) => { S.align_after = v; }),
     );
   }
   return rows;

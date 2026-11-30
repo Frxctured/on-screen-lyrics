@@ -1,6 +1,12 @@
 //! Settings schema shared by the overlay and the settings app: defaults, presets, validation, window layout, load/save.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::PathBuf;
+
+/// For choice fields: an unknown value (e.g. from a hand edit) gives that field's default instead of failing the whole
+/// file. Read as a `Value` first so a bad value is always consumed whole.
+fn or_default<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(T::deserialize(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
 #[serde(rename_all = "lowercase")]
@@ -93,8 +99,10 @@ pub const BG_SCALE: f32 = 0.8;
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Position {
+    #[serde(deserialize_with = "or_default")]
     pub anchor: Anchor,
     /// Unit of `offset_x`, `offset_y` and `width`.
+    #[serde(deserialize_with = "or_default")]
     pub unit: Unit,
     /// Distance from the anchored screen edge (ignored on the centre axis, where it shifts the overlay).
     pub offset_x: f32,
@@ -198,15 +206,21 @@ pub struct Settings {
     pub lines_before: u32,
     pub lines_after: u32,
     /// Where the main voice sits; a duet's second voice uses the mirrored side.
+    #[serde(deserialize_with = "or_default")]
     pub align: Align,
     /// Per-group alignments. Equal to `align` unless the advanced options were used.
+    #[serde(deserialize_with = "or_default")]
     pub align_before: Align,
+    #[serde(deserialize_with = "or_default")]
     pub align_current: Align,
+    #[serde(deserialize_with = "or_default")]
     pub align_after: Align,
     /// Settings window only: shows the per-group alignments.
     pub show_advanced: bool,
+    #[serde(deserialize_with = "or_default")]
     pub highlight: Highlight,
     pub show_background: bool,
+    #[serde(deserialize_with = "or_default")]
     pub profanity: Profanity,
     pub font: Font,
     pub style: Style,
@@ -306,7 +320,16 @@ impl Settings {
             _ => return None,
         };
         s.font = font;
-        s.style = style;
+        // Second voice colour, fill softness and glow are the user's own choices, not part of a preset's look.
+        let mine = &self.style;
+        s.style = Style {
+            second_voice_color: mine.second_voice_color.clone(),
+            wipe_softness: mine.wipe_softness,
+            glow_color: mine.glow_color.clone(),
+            glow_size: mine.glow_size,
+            glow_opacity: mine.glow_opacity,
+            ..style
+        };
         s.blur = blur;
         s.lines_before = before;
         s.lines_after = after;
@@ -439,8 +462,16 @@ mod tests {
         base.profanity = Profanity::First;
         base.highlight = Highlight::Line;
         base.show_background = false;
+        base.style.second_voice_color = "#12AB34".into();
+        base.style.wipe_softness = 0.0;
+        base.style.glow_color = "#FF0000".into();
+        base.style.glow_size = 20.0;
+        base.style.glow_opacity = 0.5;
         for name in PRESETS {
             let s = base.with_preset(name).unwrap();
+            let st = &s.style;
+            assert_eq!((st.second_voice_color.as_str(), st.wipe_softness), ("#12AB34", 0.0));
+            assert_eq!((st.glow_color.as_str(), st.glow_size, st.glow_opacity), ("#FF0000", 20.0, 0.5));
             assert_eq!((s.align, s.align_after, s.show_advanced), (Align::Right, Align::Left, true));
             assert_eq!((s.profanity, s.highlight, s.show_background), (Profanity::First, Highlight::Line, false));
             let mut clamped = s.clone();
@@ -542,6 +573,17 @@ mod tests {
         assert_eq!(s.style.active_color, "#FF0000");
         assert_eq!((s.align, s.profanity, s.style.glow_opacity), (Align::Center, Profanity::Off, 0.0));
         assert_eq!(serde_json::to_string(&Profanity::FirstLast).unwrap(), r#""first-last""#);
+    }
+
+    #[test]
+    fn bad_choice_resets_only_that_setting() {
+        let s: Settings = serde_json::from_str(
+            r##"{"align":"middle","align_after":{"x":[1]},"highlight":5,"profanity":"first","position":{"anchor":"nowhere","unit":"percent","width":50},"lines_after":3,"style":{"active_color":"#FF0000"}}"##,
+        )
+        .unwrap();
+        assert_eq!((s.align, s.align_after, s.highlight), (Align::Center, Align::Center, Highlight::Word));
+        assert_eq!((s.position.anchor, s.position.unit, s.position.width), (Anchor::BottomCenter, Unit::Percent, 50.0));
+        assert_eq!((s.profanity, s.lines_after, s.style.active_color.as_str()), (Profanity::First, 3, "#FF0000"));
     }
 
     #[test]
