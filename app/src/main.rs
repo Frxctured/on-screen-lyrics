@@ -108,7 +108,10 @@ fn now_ms(ui: &Ui) -> i64 {
 }
 
 fn draw(ui: &mut Ui) {
-    ui.gfx.set_pos(now_ms(ui));
+    // While fading out, the wipe stays as it was: the next track's clock must not un-sing the last line.
+    if ui.shown {
+        ui.gfx.set_pos(now_ms(ui));
+    }
     if let Err(e) = unsafe { ui.gfx.render() } {
         log(&format!("render error: {e:?}"));
     }
@@ -118,6 +121,9 @@ fn draw(ui: &mut Ui) {
             SetTimer(Some(ui.hwnd), TIMER_ANIM, 15, None);
         } else {
             let _ = KillTimer(Some(ui.hwnd), TIMER_ANIM);
+            if !ui.shown {
+                let _ = ShowWindow(ui.hwnd, SW_HIDE); // the fade-out has finished
+            }
         }
     }
 }
@@ -222,9 +228,14 @@ fn refresh(ui: &mut Ui) {
                 let _ = ShowWindow(ui.hwnd, SW_SHOWNOACTIVATE);
                 SetTimer(Some(ui.hwnd), TIMER_TICK, 100, None);
             } else {
-                let _ = ShowWindow(ui.hwnd, SW_HIDE);
                 let _ = KillTimer(Some(ui.hwnd), TIMER_TICK);
             }
+        }
+        if !show {
+            // Fade the lines out; `draw` hides the window when that is done.
+            ui.lines.clear();
+            ui.gfx.set_lines(Vec::new());
+            draw(ui);
         }
     }
     sync_capture(ui);
@@ -275,13 +286,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             UI.with(|u| {
                 if let Some(ui) = u.borrow_mut().as_mut() {
                     if msg == WM_TIMER && wp.0 == TIMER_ANIM {
-                        if ui.shown {
-                            draw(ui);
-                        } else {
-                            unsafe {
-                                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                            }
-                        }
+                        draw(ui); // also runs a fade-out after the window stopped being shown
                     } else if msg == WM_TIMER && wp.0 == TIMER_PREVIEW && ui.preview_until.is_some_and(|t| t <= Instant::now()) {
                         ui.preview_until = None;
                         unsafe {

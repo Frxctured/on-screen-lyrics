@@ -251,10 +251,10 @@ pub struct Gfx {
     lines: Vec<Shown>,
     /// Lines on screen by lyric index, including ones fading out.
     views: BTreeMap<usize, LineView>,
-    /// Attribution drawn small under the lyrics: layout, height, its y eased like a line (from, to), and its pre-drawn
-    /// look, so frames that only move the wipe do not re-rasterise it.
+    /// Attribution drawn small under the lyrics: layout, height, its y and alpha eased like a line (y from, y to,
+    /// alpha from, alpha to), and its pre-drawn look, so frames that only move the wipe do not re-rasterise it.
     credit: Option<String>,
-    credit_view: Option<(IDWriteTextLayout, f32, [f32; 2], Option<ID2D1Bitmap1>)>,
+    credit_view: Option<(IDWriteTextLayout, f32, [f32; 4], Option<ID2D1Bitmap1>)>,
     /// Lines or credit changed: positions are recomputed on the next render.
     pending: bool,
     /// Text formats or size changed: every layout is rebuilt and nothing animates.
@@ -614,7 +614,8 @@ impl Gfx {
     }
 
     /// Lays out new lines and gives every line its new target. Lines that stay on screen ease there; lines that
-    /// come or go slide along with them while fading. With no line in common (new song, seek, settings) it snaps.
+    /// come or go slide along with them while fading. With no line in common (new song, seek, hiding) lines fade in
+    /// and out in place; after a settings change it snaps.
     unsafe fn retarget(&mut self) -> Result<()> {
         unsafe {
             let p = self.progress();
@@ -681,7 +682,12 @@ impl Gfx {
                 views.insert(*idx, v);
             }
             let credit = match &self.credit {
-                Some(c) => Some(self.layout(c, &self.fmt_credit, CREDIT_SIZE, 1.0)?),
+                Some(c) => {
+                    let (l, ch) = self.layout(c, &self.fmt_credit, CREDIT_SIZE, 1.0)?;
+                    // It sits under the upcoming lines, so it follows their side.
+                    l.SetTextAlignment(dwrite_align(line_align(&self.s, Group::After, false)))?;
+                    Some((l, ch))
+                }
                 None => None,
             };
             let total = y + credit.as_ref().map_or(0.0, |c| CREDIT_GAP + c.1);
@@ -700,7 +706,7 @@ impl Gfx {
                     shift = Some(v.to[0] - v.from[0]);
                 }
             }
-            let motion = shift.is_some() && client_animations();
+            let motion = (shift.is_some() || !relayout) && client_animations();
             let shift = shift.unwrap_or(0.0);
             for v in views.values_mut() {
                 if !motion {
@@ -718,8 +724,20 @@ impl Gfx {
             }
             self.views = views;
             let credit_y = top + y + CREDIT_GAP;
-            let prev = self.credit_view.as_ref().map(|(_, _, f, _)| lerp(f[0], f[1], p));
-            self.credit_view = credit.map(|(l, ch)| (l, ch, [prev.filter(|_| motion).unwrap_or(credit_y), credit_y], None));
+            let prev = self.credit_view.take().map(|(l, ch, f, b)| (l, ch, lerp(f[0], f[1], p), lerp(f[2], f[3], p), b));
+            self.credit_view = match (credit, prev) {
+                (Some((l, ch)), prev) => {
+                    let (y, a) = match prev {
+                        Some((_, _, y, a, _)) if motion => (y, a),
+                        _ if motion => (credit_y, 0.0), // fades in where it ends up
+                        _ => (credit_y, 1.0),
+                    };
+                    Some((l, ch, [y, credit_y, a, 1.0], None))
+                }
+                // A credit that left moves with the lines while it fades out.
+                (None, Some((l, ch, y, a, b))) if motion => Some((l, ch, [y, y + shift, a, 0.0], b)),
+                (None, _) => None,
+            };
             self.anim_at = Instant::now();
             self.animating = motion;
             self.text_dirty = true;
@@ -977,8 +995,8 @@ impl Gfx {
                 top = top.min(c[0]);
                 bottom = bottom.max(c[0] + lerp(v.hs, v.hb, c[1]) + v.bg_extra());
             }
-            let credit_y = self.credit_view.as_ref().map(|(_, ch, y, _)| (lerp(y[0], y[1], p), *ch));
-            if let Some((cy, ch)) = credit_y {
+            let credit_y = self.credit_view.as_ref().map(|(_, ch, f, _)| (lerp(f[0], f[1], p), *ch, lerp(f[2], f[3], p), f[3] > 0.0));
+            if let Some((cy, ch, _, true)) = credit_y {
                 top = top.min(cy);
                 bottom = bottom.max(cy + ch);
             }
@@ -1058,9 +1076,9 @@ impl Gfx {
                         }
                     }
                     // Never in the other-lines pass: its blur would make the credit unreadable.
-                    if let (true, Some((_, _, _, Some(b))), Some((cy, _))) = (pass == credit_pass, &self.credit_view, credit_y) {
+                    if let (true, Some((_, _, _, Some(b))), Some((cy, _, ca, _))) = (pass == credit_pass, &self.credit_view, credit_y) {
                         let cy = if self.animating { cy } else { cy.round() };
-                        self.draw_bmp(b, Matrix3x2::translation(0.0, cy), 1.0, None);
+                        self.draw_bmp(b, Matrix3x2::translation(0.0, cy), ca, None);
                     }
                     ctx.EndDraw(None, None)?;
                 }
@@ -1069,6 +1087,9 @@ impl Gfx {
                     self.animating = false;
                     let lines = &self.lines;
                     self.views.retain(|k, _| lines.iter().any(|l| l.idx == *k));
+                    if self.credit_view.as_ref().is_some_and(|(_, _, f, _)| f[3] == 0.0) {
+                        self.credit_view = None; // its fade-out has finished
+                    }
                     let keep: Vec<bool> = self.views.values().map(|v| self.wipes(v)).collect();
                     for (v, _) in self.views.values_mut().zip(keep).filter(|(_, k)| !k) {
                         v.bmp = None;
