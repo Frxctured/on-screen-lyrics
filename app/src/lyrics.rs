@@ -1,4 +1,4 @@
-//! Lyrics lookup with an on-disk cache: LRCLIB first, then Spicy Lyrics. Blocking: call from a worker thread.
+//! Lyrics lookup with an on-disk cache: Spicy Lyrics word-synced lyrics first, then LRCLIB. Blocking: call from a worker thread.
 use crate::lrc::{self, Line};
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,7 +41,14 @@ struct Hit {
 }
 
 fn cache_file(t: &Track) -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OnScreenLyrics").join("cache");
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OnScreenLyrics");
+    // `cache` held line-only lyrics from before Spicy came first; LRCLIB entries there never expire, so they would
+    // keep songs from ever getting word timings.
+    static DROP_OLD: std::sync::Once = std::sync::Once::new();
+    DROP_OLD.call_once(|| {
+        let _ = std::fs::remove_dir_all(base.join("cache"));
+    });
+    let dir = base.join("cache2");
     std::fs::create_dir_all(&dir).ok()?;
     let name: String = format!("{} - {} - {}", t.artist, t.title, t.duration_s)
         .chars()
@@ -99,8 +106,9 @@ fn lrclib(t: &Track) -> Result<Option<String>, ()> {
         .and_then(|h| h.synced_lyrics))
 }
 
-/// Searches Spicy Lyrics and returns the lyrics as LRC text with credit tags, or `None` when it has no synced lyrics.
-fn spicy(t: &Track) -> Result<Option<String>, ()> {
+/// Searches Spicy Lyrics and returns the lyrics as LRC text with credit tags plus whether they have word timings, or
+/// `None` when it has no synced lyrics.
+fn spicy(t: &Track) -> Result<Option<(String, bool)>, ()> {
     if SPICY_KEY.is_empty() {
         return Ok(None);
     }
@@ -118,13 +126,45 @@ fn spicy(t: &Track) -> Result<Option<String>, ()> {
     Ok(spicy_to_lrc(&lyrics["Body"]))
 }
 
-fn lrc_stamp(secs: f64) -> String {
+fn stamp_body(secs: f64) -> String {
     let cs = (secs.max(0.0) * 100.0).round() as i64;
-    format!("[{:02}:{:02}.{:02}]", cs / 6000, cs / 100 % 60, cs % 100)
+    format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
 }
 
-/// Converts a Spicy Lyrics `Body` to LRC with credit tags. `Static` lyrics have no timings and give `None`.
-fn spicy_to_lrc(b: &Value) -> Option<String> {
+fn lrc_stamp(secs: f64) -> String {
+    format!("[{}]", stamp_body(secs))
+}
+
+/// Spicy syllables as enhanced-LRC text (`<t>seg<t>seg<t>`, see `lrc::parse`). A pause of 10 ms or more between two
+/// syllables gets its own end stamp so held notes keep their length. Syllables without times give plain text.
+fn syllable_text(syls: &[&Value]) -> String {
+    let seg = |s: &Value| {
+        let mut t = s["Text"].as_str().unwrap_or("").replace(['\n', '<', '>'], " ");
+        if !s["IsPartOfWord"].as_bool().unwrap_or(false) {
+            t.push(' ');
+        }
+        t
+    };
+    if syls.iter().any(|s| s["StartTime"].as_f64().is_none()) {
+        return syls.iter().map(|s| seg(s)).collect::<String>().trim_end().to_string();
+    }
+    let mut out = String::new();
+    for (i, s) in syls.iter().enumerate() {
+        let start = s["StartTime"].as_f64().unwrap_or(0.0);
+        let next = syls.get(i + 1).and_then(|n| n["StartTime"].as_f64());
+        let end = s["EndTime"].as_f64().or(next).unwrap_or(start);
+        let text = seg(s);
+        out.push_str(&format!("<{}>{}", stamp_body(start), if next.is_none() { text.trim_end() } else { &text }));
+        if next.is_none_or(|n| n - end >= 0.01) {
+            out.push_str(&format!("<{}>", stamp_body(end)));
+        }
+    }
+    out
+}
+
+/// Converts a Spicy Lyrics `Body` to LRC with credit tags, and whether it has word timings. `Static` lyrics have no
+/// timings and give `None`.
+fn spicy_to_lrc(b: &Value) -> Option<(String, bool)> {
     let mut out = String::new();
     let source = b["source"].as_str().unwrap_or("unknown");
     let name = |c: &Value| c["username"].as_str().map(str::to_string);
@@ -144,28 +184,39 @@ fn spicy_to_lrc(b: &Value) -> Option<String> {
             out.push_str(&format!("{LINK_TAG}{role} {n}|{url}]\n"));
         }
     }
+    let word = b["Type"] == "Syllable";
     let mut lines = 0;
     for l in b["Content"].as_array()? {
-        let (start, text) = match b["Type"].as_str()? {
-            "Line" => (l["StartTime"].as_f64()?, l["Text"].as_str()?.to_string()),
+        let (start, text, bg) = match b["Type"].as_str()? {
+            "Line" => (l["StartTime"].as_f64()?, l["Text"].as_str()?.replace('\n', " "), String::new()),
             "Syllable" => {
                 let lead = &l["Lead"];
-                let mut text = String::new();
-                for s in lead["Syllables"].as_array()? {
-                    text.push_str(s["Text"].as_str().unwrap_or(""));
-                    if !s["IsPartOfWord"].as_bool().unwrap_or(false) {
-                        text.push(' ');
-                    }
-                }
-                let start = lead["StartTime"].as_f64().or_else(|| lead["Syllables"][0]["StartTime"].as_f64())?;
-                (start, text.trim_end().to_string())
+                let syls: Vec<&Value> = lead["Syllables"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+                let bg: Vec<&Value> = l["Background"].as_array().into_iter().flatten().flat_map(|v| v["Syllables"].as_array().into_iter().flatten()).collect();
+                let start = lead["StartTime"].as_f64().or_else(|| syls.first().or(bg.first()).and_then(|s| s["StartTime"].as_f64()))?;
+                (start, syllable_text(&syls), if bg.is_empty() { String::new() } else { syllable_text(&bg) })
             }
             _ => return None,
         };
-        out.push_str(&format!("{}{}\n", lrc_stamp(start), text.replace('\n', " ")));
+        let side = if l["OppositeAligned"].as_bool().unwrap_or(false) { lrc::SECOND_TAG } else { "" };
+        out.push_str(&format!("{}{side}{text}\n", lrc_stamp(start)));
+        if !bg.is_empty() {
+            out.push_str(&format!("{}{bg}\n", lrc::BG_TAG));
+        }
         lines += 1;
     }
-    (lines > 0).then_some(out)
+    (lines > 0).then_some((out, word))
+}
+
+/// Chooses what to show and whether to cache it: Spicy word-synced lyrics, else LRCLIB, else Spicy line lyrics.
+/// `None` is a temporary failure. A Spicy failure is never cached, so the next play tries Spicy again.
+fn pick(spicy: Result<Option<(String, bool)>, ()>, lrclib: impl FnOnce() -> Result<Option<String>, ()>) -> Option<(String, bool)> {
+    match spicy {
+        Ok(Some((s, true))) => Some((s, true)),
+        Ok(Some((s, false))) => Some((lrclib().ok().flatten().unwrap_or(s), true)),
+        Ok(None) => lrclib().ok().map(|c| (c.unwrap_or_default(), true)),
+        Err(()) => lrclib().ok().flatten().map(|c| (c, false)),
+    }
 }
 
 /// Reads lines and credit tags from cached LRC text.
@@ -192,13 +243,8 @@ pub fn fetch(t: &Track) -> Found {
             }
         }
     }
-    let text = match lrclib(t) {
-        Ok(Some(s)) => Ok(s),
-        Ok(None) => spicy(t).map(Option::unwrap_or_default),
-        Err(()) => Err(()),
-    };
-    let Ok(text) = text else { return Found::default() }; // temporary failure: retry next time the song plays
-    if let Some(p) = cache {
+    let Some((text, keep)) = pick(spicy(t), || lrclib(t)) else { return Found::default() }; // retry next time the song plays
+    if let (Some(p), true) = (cache, keep) {
         let _ = std::fs::write(p, &text);
     }
     parse(&text)
@@ -215,13 +261,19 @@ mod tests {
             "UploadAttribution": { "Uploader": { "id": "1", "username": "ann", "url": "https://spicylyrics.org/uid/1" } },
             "Content": [
                 { "Type": "Vocal", "Lead": { "StartTime": 1.5, "Syllables": [
-                    { "Text": "Hel", "IsPartOfWord": true }, { "Text": "lo", "IsPartOfWord": false }, { "Text": "world" } ] } },
-                { "Type": "Vocal", "Lead": { "Syllables": [ { "Text": "again", "StartTime": 65.25 } ] } }
+                    { "Text": "Hel", "IsPartOfWord": true, "StartTime": 1.5, "EndTime": 1.8 },
+                    { "Text": "lo", "IsPartOfWord": false, "StartTime": 1.8, "EndTime": 2.0 },
+                    { "Text": "world", "StartTime": 2.5, "EndTime": 3.0 } ] } },
+                { "Type": "Vocal", "Lead": { "Syllables": [ { "Text": "again", "StartTime": 65.25, "EndTime": 66.0 } ] } }
             ]
         });
-        let f = parse(&spicy_to_lrc(&body).unwrap());
+        let (text, word) = spicy_to_lrc(&body).unwrap();
+        assert!(word);
+        let f = parse(&text);
         let got: Vec<(i64, &str)> = f.lines.iter().map(|l| (l.t_ms, l.text.as_str())).collect();
         assert_eq!(got, vec![(1500, "Hello world"), (65250, "again")]);
+        let syls: Vec<(i64, i64, &str)> = f.lines[0].syls.iter().map(|s| (s.start_ms, s.end_ms, s.text.as_str())).collect();
+        assert_eq!(syls, vec![(1500, 1800, "Hel"), (1800, 2000, "lo "), (2500, 3000, "world")]);
         assert_eq!(f.credit.as_deref(), Some("Lyrics from Spicy Lyrics, synced by ann"));
         assert_eq!(f.links, vec![("Synced by ann".to_string(), "https://spicylyrics.org/uid/1".to_string())]);
     }
@@ -229,11 +281,57 @@ mod tests {
     #[test]
     fn spicy_line_and_static_lyrics() {
         let line = serde_json::json!({ "source": "apple_music", "Type": "Line", "Content": [ { "Text": "a line", "StartTime": 2.0 } ] });
-        let f = parse(&spicy_to_lrc(&line).unwrap());
+        let f = parse(&spicy_to_lrc(&line).unwrap().0);
         assert_eq!((f.lines[0].t_ms, f.lines[0].text.as_str()), (2000, "a line"));
         assert_eq!(f.credit.as_deref(), Some("Lyrics from Apple Music via Spicy Lyrics"));
         let stat = serde_json::json!({ "source": "spotify", "Type": "Static", "Lines": [ { "Text": "x" } ] });
         assert_eq!(spicy_to_lrc(&stat), None);
+    }
+
+    #[test]
+    fn spicy_duet_and_background() {
+        let body = serde_json::json!({
+            "source": "spicy_lyrics", "Type": "Syllable",
+            "Content": [ { "Type": "Vocal", "OppositeAligned": true,
+                "Lead": { "Syllables": [], "StartTime": 3.573, "EndTime": 6.092 },
+                "Background": [ { "Syllables": [
+                    { "Text": "Ooh,", "IsPartOfWord": false, "StartTime": 3.573, "EndTime": 4.754 },
+                    { "Text": "ooh", "IsPartOfWord": false, "StartTime": 4.754, "EndTime": 6.092 } ], "StartTime": 3.573, "EndTime": 6.092 } ] } ]
+        });
+        let f = parse(&spicy_to_lrc(&body).unwrap().0);
+        assert_eq!(f.lines.len(), 1);
+        let l = &f.lines[0];
+        assert!(l.second);
+        assert_eq!((l.t_ms, l.text.as_str(), l.bg_text().as_str()), (3570, "", "Ooh, ooh"));
+        assert_eq!(l.bg.iter().map(|s| s.end_ms).collect::<Vec<_>>(), vec![4750, 6090]);
+    }
+
+    #[test]
+    fn spicy_line_type_reads_side() {
+        let line = serde_json::json!({ "Type": "Line", "Content": [ { "Text": "hi", "StartTime": 1.0, "OppositeAligned": true } ] });
+        let (text, word) = spicy_to_lrc(&line).unwrap();
+        assert!(!word);
+        assert!(parse(&text).lines[0].second);
+    }
+
+    #[test]
+    fn pick_table() {
+        let word = || Ok(Some(("W".to_string(), true)));
+        let line = || Ok(Some(("L".to_string(), false)));
+        let lrc = || Ok(Some("C".to_string()));
+        let none = || Ok(None);
+        let err = || Err(());
+        let r = |s: &str, c: bool| Some((s.to_string(), c));
+        assert_eq!(pick(word(), || panic!("LRCLIB must not be asked")), r("W", true));
+        assert_eq!(pick(line(), lrc), r("C", true));
+        assert_eq!(pick(line(), none), r("L", true));
+        assert_eq!(pick(line(), err), r("L", true));
+        assert_eq!(pick(Ok(None), lrc), r("C", true));
+        assert_eq!(pick(Ok(None), none), r("", true));
+        assert_eq!(pick(Ok(None), err), None);
+        assert_eq!(pick(Err(()), lrc), r("C", false));
+        assert_eq!(pick(Err(()), none), None);
+        assert_eq!(pick(Err(()), err), None);
     }
 
     #[test]

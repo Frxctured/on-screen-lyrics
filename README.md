@@ -5,7 +5,7 @@ Line-synced lyrics for whatever is playing, drawn as a transparent, click-throug
 ## How it works
 
 - **Now playing:** Windows media controls (SMTC). Works with Spotify, browsers and most players.
-- **Lyrics:** [LRCLIB](https://lrclib.net) first, then [Spicy Lyrics](https://spicylyrics.org) when LRCLIB has none. Spicy Lyrics results are credited on the overlay.
+- **Lyrics:** [Spicy Lyrics](https://spicylyrics.org) when it has word-synced lyrics, then [LRCLIB](https://lrclib.net), then Spicy Lyrics' line-synced lyrics. Spicy Lyrics results are credited on the overlay.
 - **Overlay:** native Direct2D/DirectWrite window with optional glass blur of the desktop behind the text. It is hidden from screenshots and screen sharing unless "Allow being captured" is on.
 
 ## Layout
