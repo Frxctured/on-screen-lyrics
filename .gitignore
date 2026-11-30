@@ -10,3 +10,4 @@ node_modules/
 /spike2/
 /docs/*.png
 .claude/settings.local.json
+examples_priv/
