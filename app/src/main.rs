@@ -3,6 +3,7 @@ mod gfx;
 mod lrc;
 mod lyrics;
 mod media;
+mod profanity;
 
 use gfx::Gfx;
 use lyrics_core::ipc::{CMD_HEARTBEAT, CMD_PREVIEW_OFF, CMD_SETTINGS};
@@ -170,7 +171,7 @@ fn apply_settings(ui: &mut Ui, mut s: Settings) {
 fn refresh(ui: &mut Ui) {
     let (before, after) = (ui.settings.lines_before as usize, ui.settings.lines_after as usize);
     let previewing = ui.preview_until.is_some_and(|t| t > Instant::now());
-    let (lines, show, credit) = if previewing {
+    let (mut lines, show, credit) = if previewing {
         let sample: Vec<lrc::Line> = SAMPLE.iter().map(|t| lrc::Line { text: t.to_string(), ..Default::default() }).collect();
         (lrc::window(&sample, &[4], before, after), true, None)
     } else {
@@ -183,6 +184,9 @@ fn refresh(ui: &mut Ui) {
             _ => (Vec::new(), false, None),
         }
     };
+    for l in &mut lines {
+        profanity::mask_line(&mut l.line, ui.settings.profanity);
+    }
     ui.links = credit.as_ref().map(|f| f.links.clone()).unwrap_or_default();
     let credit = credit.and_then(|f| f.credit.clone());
     let credit_changed = credit != ui.credit;

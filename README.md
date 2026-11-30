@@ -37,3 +37,7 @@ Without a key the app uses LRCLIB only. To add Spicy Lyrics as a second source, 
 3. Copy `.env.example` to `.env` and set `SL_PK=sl_pk_...`, then rebuild. `SL_PK` can also be set as an environment variable, for example from a CI secret.
 
 The key is built into `OnScreenLyrics.exe` and is public by design. Never use a secret key (`sl_sk_...`); the build refuses one.
+
+## Profanity list
+
+The optional profanity filter (Settings > General) masks words from [`app/profanity.txt`](app/profanity.txt). To add a word, edit that file and open a pull request: one lowercase word per line, and a trailing `*` also matches longer words (`fuck*` covers "fucking"). Matching is whole-word, so `ass` never masks "class". `cargo test -p app` checks the file format.
