@@ -1,6 +1,6 @@
 [package]
 name = "settings-app"
-version = "0.1.0"
+version = "0.2.0"
 description = "On Screen Lyrics settings and setup wizard"
 edition = "2024"
 
