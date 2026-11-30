@@ -27,3 +27,13 @@ cd settings && npm install && npm run tauri build -- --no-bundle
 ```
 
 Run `target/release/app.exe`. The first start opens the setup wizard.
+
+### Spicy Lyrics key (optional)
+
+Without a key the app uses LRCLIB only. To add Spicy Lyrics as a second source, use your own key (the official releases have their own, so forks don't share its limits):
+
+1. Create an application on [developers.spicylyrics.org](https://developers.spicylyrics.org).
+2. Enable client access and add the **No origin header** allowlist entry.
+3. Copy `.env.example` to `.env` and set `SL_PK=sl_pk_...`, then rebuild. `SL_PK` can also be set as an environment variable, for example from a CI secret.
+
+The key is built into `app.exe` and is public by design. Never use a secret key (`sl_sk_...`); the build refuses one.

@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Spicy Lyrics publishable key (`sl_pk_...`). Public by design: it ships in the app. Empty disables the source.
-const SPICY_KEY: &str = "";
+/// Spicy Lyrics publishable key (`sl_pk_...`), set by build.rs from `SL_PK`. Public by design: it ships in the app.
+/// Empty disables the source.
+const SPICY_KEY: &str = env!("SL_PK");
 /// Spicy Lyrics terms: stored responses must be refetched or dropped within 30 days. "No lyrics" uses the same age
 /// so songs that get lyrics later are found again.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -108,6 +109,7 @@ fn spicy(t: &Track) -> Result<Option<String>, ()> {
     }
     let dur = t.duration_s.to_string();
     let q = [("title", t.title.as_str()), ("artist", t.artist.as_str()), ("album", t.album.as_str()), ("duration", dur.as_str()), ("limit", "1")];
+    let q: Vec<_> = q.into_iter().filter(|(_, v)| !v.is_empty()).collect(); // an empty parameter is a 400
     let Some(search) = get::<Value>("https://api.spicylyrics.org/v1/tracks/search", &q, Some(SPICY_KEY))? else { return Ok(None) };
     // Only `exact` is safe to take automatically: another version of a song has different timings.
     let first = &search["Body"]["results"][0];

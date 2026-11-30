@@ -2,6 +2,9 @@
 node_modules/
 /settings/dist/
 /settings/src-tauri/gen/
+
+.env
+
 # Throwaway prototypes and their screenshots (may show the desktop).
 /spike/
 /spike2/
