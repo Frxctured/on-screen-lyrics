@@ -3,6 +3,7 @@ name = "settings-app"
 version = "0.2.1"
 description = "On Screen Lyrics settings and setup wizard"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [lib]
 name = "settings_lib"

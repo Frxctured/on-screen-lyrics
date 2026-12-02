@@ -31,7 +31,7 @@ jobs:
         env:
           SL_PK: ${{ secrets.SL_PK }}
         run: |
-          # Without it the release silently falls back to LRCLIB only.
+          # Without it the release silently falls back to Unison and LRCLIB only.
           if (-not $env:SL_PK) { Write-Error "Repository secret SL_PK is missing"; exit 1 }
 
       - name: Test

@@ -22,7 +22,7 @@ jobs:
           cache: npm
           cache-dependency-path: settings/package-lock.json
 
-      # SL_PK stays unset: the build allows an empty key (LRCLIB only).
+      # SL_PK stays unset: the build allows an empty key (Unison and LRCLIB only).
       - name: Test
         run: cargo test -p app -p lyrics-core
 

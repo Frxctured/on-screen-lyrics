@@ -1,4 +1,5 @@
-//! Lyrics lookup with an on-disk cache: Spicy Lyrics word-synced lyrics first, then LRCLIB. Blocking: call from a worker thread.
+//! Lyrics lookup with an on-disk cache: word-synced lyrics from Spicy Lyrics, then Unison, then LRCLIB. Blocking: call
+//! from a worker thread.
 use crate::lrc::{self, Line};
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,11 +13,17 @@ const SPICY_KEY: &str = env!("SL_PK");
 /// Spicy Lyrics terms: stored responses must be refetched or dropped within 30 days. "No lyrics" uses the same age
 /// so songs that get lyrics later are found again.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
-/// LRCLIB lyrics are cached after Spicy Lyrics had none; Spicy is asked again after this in case it has them by then.
+/// LRCLIB lyrics are cached after Spicy Lyrics and Unison had no word timings; they are asked again after this in
+/// case they have them by then.
 const LRCLIB_RETRY: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Cache file tags. `lrc::parse` ignores them because they are not timestamps.
 const CREDIT_TAG: &str = "[osl-credit:";
 const LINK_TAG: &str = "[osl-link:";
+/// Unison (Better Lyrics' community lyrics): free reads, no key. Its terms require crediting Unison and the submitter,
+/// each linked.
+const UNISON: &str = "https://unison.betterlyrics.org";
+const UNISON_CREDIT: &str = "Lyrics from Unison";
+const TTM: &str = "http://www.w3.org/ns/ttml#metadata";
 
 #[derive(Debug, Clone)]
 pub struct Track {
@@ -71,7 +78,9 @@ pub(crate) fn get<T: serde::de::DeserializeOwned>(url: &str, q: &[(&str, &str)],
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
         .build()
         .into();
-    let mut req = agent.get(url).header("User-Agent", concat!("OnScreenLyrics/", env!("CARGO_PKG_VERSION")));
+    // Unison asks clients to send their name and a link, so its operators can get in touch
+    let ua = concat!("OnScreenLyrics/", env!("CARGO_PKG_VERSION"), " (+https://github.com/Frxctured/on-screen-lyrics)");
+    let mut req = agent.get(url).header("User-Agent", ua);
     if let Some(k) = bearer {
         req = req.header("Authorization", format!("Bearer {k}"));
     }
@@ -221,14 +230,162 @@ fn spicy_to_lrc(b: &Value) -> Option<(String, bool)> {
     (lines > 0).then_some((out, word))
 }
 
-/// Chooses what to show and whether to cache it: Spicy word-synced lyrics, else LRCLIB, else Spicy line lyrics.
-/// `None` is a temporary failure. A Spicy failure is never cached, so the next play tries Spicy again.
-fn pick(spicy: Result<Option<(String, bool)>, ()>, lrclib: impl FnOnce() -> Result<Option<String>, ()>) -> Option<(String, bool)> {
-    match spicy {
-        Ok(Some((s, true))) => Some((s, true)),
-        Ok(Some((s, false))) => Some((lrclib().ok().flatten().unwrap_or(s), true)),
-        Ok(None) => lrclib().ok().map(|c| (c.unwrap_or_default(), true)),
-        Err(()) => lrclib().ok().flatten().map(|c| (c, false)),
+/// Looks the track up on Unison: LRC text with credit tags plus whether it has word timings, or `None`.
+fn unison(t: &Track) -> Result<Option<(String, bool)>, ()> {
+    if t.title.is_empty() || t.artist.is_empty() {
+        return Ok(None);
+    }
+    let dur = t.duration_s.to_string();
+    let mut q = vec![("song", t.title.as_str()), ("artist", t.artist.as_str())];
+    if t.duration_s > 0 {
+        q.push(("duration", dur.as_str())); // Unison matches within 2 s, so another version is not taken
+    }
+    let Some(v) = get::<Value>(&format!("{UNISON}/lyrics"), &q, None)? else {
+        crate::dlog("unison: not found");
+        return Ok(None);
+    };
+    if v["success"] != true {
+        return Err(()); // the docs say to check this before reading `data`
+    }
+    let r = unison_to_lrc(&v["data"]);
+    crate::dlog(match &r { Some((_, true)) => "unison lyrics: word timing", Some((_, false)) => "unison lyrics: line timing", None => "unison lyrics: none usable (plain or empty)" });
+    Ok(r)
+}
+
+/// Converts a Unison lyric (`format` ttml or lrc) to LRC with credit tags, and whether it has word timings.
+fn unison_to_lrc(d: &Value) -> Option<(String, bool)> {
+    let lyrics = d["lyrics"].as_str()?;
+    let body = match d["format"].as_str()? {
+        "ttml" => ttml_to_lrc(lyrics)?,
+        // community text: drop lines that would pose as our credit or tray links
+        "lrc" => lyrics.lines().filter(|l| !l.trim_start().starts_with("[osl-")).map(|l| format!("{l}\n")).collect(),
+        _ => return None,
+    };
+    let lines = lrc::parse(&body);
+    if lines.is_empty() {
+        return None;
+    }
+    let word = lines.iter().any(|l| !l.syls.is_empty() || !l.bg.is_empty());
+    let clean = |s: &str| s.replace(['\n', '\r', '|'], " "); // keeps the tag lines intact
+    let id = |v: &Value| v.as_str().filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))).map(str::to_string);
+    let name = d["submitter"]["displayName"].as_str().map(clean);
+    let mut out = match &name {
+        Some(n) => format!("{CREDIT_TAG}{UNISON_CREDIT}, synced by {n}]\n"),
+        None => format!("{CREDIT_TAG}{UNISON_CREDIT}]\n"),
+    };
+    let song = id(&d["videoId"]).map_or(UNISON.to_string(), |v| format!("{UNISON}/song/{v}"));
+    out.push_str(&format!("{LINK_TAG}Lyrics on Unison|{song}]\n"));
+    if let (Some(n), Some(k)) = (&name, id(&d["submitter"]["keyId"])) {
+        out.push_str(&format!("{LINK_TAG}Synced by {n}|{UNISON}/curator/{k}]\n"));
+    }
+    out.push_str(&body);
+    Some((out, word))
+}
+
+/// TTML clock time (`h:m:s.f`, `m:s.f`, `s.f`) or offset (`1.5s`, `150ms`) in seconds.
+fn ttml_time(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let v = if let Some(ms) = s.strip_suffix("ms") {
+        ms.parse::<f64>().ok()? / 1000.0
+    } else if let Some(sec) = s.strip_suffix('s') {
+        sec.parse().ok()?
+    } else {
+        s.split(':').try_fold(0.0, |acc, p| Some(acc * 60.0 + p.parse::<f64>().ok()?))?
+    };
+    v.is_finite().then_some(v)
+}
+
+/// Timed `span`s under `parent` as Spicy-style syllables (for `syllable_text`); background (`x-bg`) spans go to `bg`.
+/// Whitespace between spans ends a word. Spans with other roles (translation, romanization) are skipped.
+fn ttml_spans(parent: roxmltree::Node, out: &mut Vec<Value>, mut bg: Option<&mut Vec<Value>>) {
+    for n in parent.children() {
+        if n.is_text() {
+            if n.text().is_some_and(|t| t.chars().any(char::is_whitespace)) {
+                if let Some(last) = out.last_mut() {
+                    last["IsPartOfWord"] = false.into();
+                }
+            }
+            continue;
+        }
+        if !n.is_element() || n.tag_name().name() != "span" {
+            continue;
+        }
+        match n.attribute((TTM, "role")) {
+            Some("x-bg") => {
+                if let Some(b) = bg.as_deref_mut() {
+                    ttml_spans(n, b, None);
+                }
+            }
+            Some(_) => {}
+            None => {
+                let text: String = n.descendants().filter_map(|d| d.text().filter(|_| d.is_text())).collect();
+                let (start, end) = (n.attribute("begin").and_then(ttml_time), n.attribute("end").and_then(ttml_time));
+                out.push(serde_json::json!({ "Text": text.trim(), "IsPartOfWord": !text.ends_with(char::is_whitespace), "StartTime": start, "EndTime": end }));
+            }
+        }
+    }
+    if let Some(last) = out.last_mut() {
+        last["IsPartOfWord"] = false.into();
+    }
+}
+
+/// Text of a line-synced `p`, without translation, romanization or background spans.
+fn ttml_text(n: roxmltree::Node) -> String {
+    n.children()
+        .map(|c| if c.is_text() { c.text().unwrap_or("").to_string() } else if c.is_element() && c.attribute((TTM, "role")).is_none() { ttml_text(c) } else { String::new() })
+        .collect()
+}
+
+/// TTML (Apple Music style, as Unison and Better Lyrics Composer write it) to LRC. The first singer (`ttm:agent`) is
+/// the main voice; lines by any other singer are duet lines.
+fn ttml_to_lrc(src: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(src).ok()?;
+    let mut out = String::new();
+    let mut main_agent = None;
+    for p in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "p") {
+        let Some(start) = p.attribute("begin").and_then(ttml_time) else { continue };
+        let agent = p.attribute((TTM, "agent"));
+        main_agent = main_agent.or(agent);
+        let side = if agent.is_some() && agent != main_agent { lrc::SECOND_TAG } else { "" };
+        let (mut syls, mut bg) = (Vec::new(), Vec::new());
+        ttml_spans(p, &mut syls, Some(&mut bg));
+        let text = if syls.is_empty() { ttml_text(p).split_whitespace().collect::<Vec<_>>().join(" ") } else { syllable_text(&syls.iter().collect::<Vec<_>>()) };
+        out.push_str(&format!("{}{side}{text}\n", lrc_stamp(start)));
+        if !bg.is_empty() {
+            // TTML wraps background vocals in parentheses; the overlay draws them apart already
+            if let Some(f) = bg.first_mut() {
+                f["Text"] = f["Text"].as_str().unwrap_or("").trim_start_matches('(').into();
+            }
+            if let Some(l) = bg.last_mut() {
+                l["Text"] = l["Text"].as_str().unwrap_or("").trim_end_matches(')').into();
+            }
+            out.push_str(&format!("{}{}\n", lrc::BG_TAG, syllable_text(&bg.iter().collect::<Vec<_>>())));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+type Got = Result<Option<(String, bool)>, ()>;
+
+/// Chooses what to show and whether to cache it: word-synced lyrics from Spicy, then Unison; else LRCLIB; else line
+/// lyrics from Spicy, then Unison. `None` is a temporary failure. A result picked while Spicy or Unison failed is not
+/// cached, so the next play asks them again.
+fn pick(spicy: Got, unison: impl FnOnce() -> Got, lrclib: impl FnOnce() -> Result<Option<String>, ()>) -> Option<(String, bool)> {
+    let word = |r: &Got| matches!(r, Ok(Some((_, true))));
+    if word(&spicy) {
+        return spicy.ok().flatten().map(|(s, _)| (s, true));
+    }
+    let unison = unison();
+    if word(&unison) {
+        return unison.ok().flatten().map(|(s, _)| (s, true));
+    }
+    let keep = spicy.is_ok() && unison.is_ok();
+    let lrclib = lrclib();
+    let all_answered = keep && lrclib.is_ok();
+    let line = |r: Got| r.ok().flatten().map(|(s, _)| s);
+    match lrclib.ok().flatten().or_else(|| line(spicy)).or_else(|| line(unison)) {
+        Some(s) => Some((s, keep)),
+        None => all_answered.then(|| (String::new(), true)),
     }
 }
 
@@ -245,17 +402,25 @@ fn parse(src: &str) -> Found {
 }
 
 /// Whether a cache entry is due for a new lookup, and whether it may still be shown when that lookup fails.
-/// Spicy Lyrics results and "no lyrics" expire (Spicy terms) and are never shown stale. LRCLIB lyrics may be kept for
-/// good, but Spicy is asked again now and then while it is enabled.
-fn cache_state(s: &str, age: Option<Duration>, spicy_on: bool) -> (bool, bool) {
+/// Credited results (Spicy Lyrics, Unison) and "no lyrics" expire (Spicy terms; Unison lyrics get community edits) and
+/// are never shown stale. LRCLIB lyrics may be kept for good, but Spicy and Unison are asked again now and then.
+fn cache_state(s: &str, age: Option<Duration>) -> (bool, bool) {
     let lrclib = !(s.is_empty() || s.contains(CREDIT_TAG));
-    let max = if !lrclib { MAX_AGE } else if spicy_on { LRCLIB_RETRY } else { Duration::MAX };
+    let max = if lrclib { LRCLIB_RETRY } else { MAX_AGE };
     (age.is_none_or(|a| a >= max), lrclib)
 }
 
 /// Where cached or picked LRC text came from, for the debug log.
 fn source(s: &str) -> &'static str {
-    if s.is_empty() { "no lyrics" } else if s.contains(CREDIT_TAG) { "spicy" } else { "lrclib" }
+    if s.is_empty() {
+        "no lyrics"
+    } else if s.contains(&format!("{CREDIT_TAG}{UNISON_CREDIT}")) {
+        "unison"
+    } else if s.contains(CREDIT_TAG) {
+        "spicy"
+    } else {
+        "lrclib"
+    }
 }
 
 /// Deletes the cached result for a track so the next `fetch` looks it up again.
@@ -273,7 +438,7 @@ pub fn fetch(t: &Track) -> Found {
     if let Some(p) = &cache {
         let age = std::fs::metadata(p).and_then(|m| m.modified()).ok().map(|m| SystemTime::now().duration_since(m).unwrap_or_default());
         if let Ok(s) = std::fs::read_to_string(p) {
-            match cache_state(&s, age, !SPICY_KEY.is_empty()) {
+            match cache_state(&s, age) {
                 (false, _) => {
                     crate::dlog(&format!("cache hit: {}", source(&s)));
                     return parse(&s);
@@ -284,7 +449,7 @@ pub fn fetch(t: &Track) -> Found {
         }
     }
     // Temporary failure: show the old LRCLIB lyrics if there are any, and retry next time the song plays.
-    let Some((text, keep)) = pick(spicy(t), || lrclib(t)) else {
+    let Some((text, keep)) = pick(spicy(t), || unison(t), || lrclib(t)) else {
         crate::dlog("pick: temporary failure, not cached");
         return stale.map(|s| parse(&s)).unwrap_or_default();
     };
@@ -361,22 +526,35 @@ mod tests {
 
     #[test]
     fn pick_table() {
-        let word = || Ok(Some(("W".to_string(), true)));
-        let line = || Ok(Some(("L".to_string(), false)));
+        let s = |v: &str, w: bool| -> Got { Ok(Some((v.to_string(), w))) };
         let lrc = || Ok(Some("C".to_string()));
-        let none = || Ok(None);
-        let err = || Err(());
+        // generic, so one name serves both the Unison and the LRCLIB argument
+        fn none<T>() -> Result<Option<T>, ()> { Ok(None) }
+        fn err<T>() -> Result<Option<T>, ()> { Err(()) }
         let r = |s: &str, c: bool| Some((s.to_string(), c));
-        assert_eq!(pick(word(), || panic!("LRCLIB must not be asked")), r("W", true));
-        assert_eq!(pick(line(), lrc), r("C", true));
-        assert_eq!(pick(line(), none), r("L", true));
-        assert_eq!(pick(line(), err), r("L", true));
-        assert_eq!(pick(Ok(None), lrc), r("C", true));
-        assert_eq!(pick(Ok(None), none), r("", true));
-        assert_eq!(pick(Ok(None), err), None);
-        assert_eq!(pick(Err(()), lrc), r("C", false));
-        assert_eq!(pick(Err(()), none), None);
-        assert_eq!(pick(Err(()), err), None);
+        let no_lrclib = || panic!("LRCLIB must not be asked");
+        // Spicy word-synced wins; Unison and LRCLIB are not asked
+        assert_eq!(pick(s("W", true), || panic!("Unison must not be asked"), no_lrclib), r("W", true));
+        // Unison word-synced beats LRCLIB and Spicy line lyrics
+        assert_eq!(pick(Ok(None), || s("U", true), no_lrclib), r("U", true));
+        assert_eq!(pick(s("L", false), || s("U", true), no_lrclib), r("U", true));
+        assert_eq!(pick(Err(()), || s("U", true), no_lrclib), r("U", true));
+        // no word timings anywhere: LRCLIB, then Spicy line, then Unison line
+        assert_eq!(pick(s("L", false), none, lrc), r("C", true));
+        assert_eq!(pick(s("L", false), || s("UL", false), none), r("L", true));
+        assert_eq!(pick(s("L", false), none, err), r("L", true));
+        assert_eq!(pick(Ok(None), || s("UL", false), none), r("UL", true));
+        assert_eq!(pick(Ok(None), || s("UL", false), err), r("UL", true));
+        assert_eq!(pick(Ok(None), none, lrc), r("C", true));
+        assert_eq!(pick(Ok(None), none, none), r("", true));
+        assert_eq!(pick(Ok(None), none, err), None);
+        // Spicy or Unison failed: show a fallback but do not cache it
+        assert_eq!(pick(Err(()), none, lrc), r("C", false));
+        assert_eq!(pick(Ok(None), err, lrc), r("C", false));
+        assert_eq!(pick(s("L", false), err, none), r("L", false));
+        assert_eq!(pick(Err(()), none, none), None);
+        assert_eq!(pick(Ok(None), err, none), None);
+        assert_eq!(pick(Err(()), err, err), None);
     }
 
     #[test]
@@ -384,13 +562,60 @@ mod tests {
         let day = |d: u64| Some(Duration::from_secs(d * 24 * 3600));
         let spicy = format!("{CREDIT_TAG}x]\n[00:01.00]a");
         let lrclib = "[00:01.00]a";
-        assert_eq!(cache_state(lrclib, day(6), true), (false, true));
-        assert_eq!(cache_state(lrclib, day(8), true), (true, true)); // ask Spicy again, keep LRCLIB as fallback
-        assert_eq!(cache_state(lrclib, day(9999), false), (false, true)); // no Spicy key: nothing new to find
-        assert_eq!(cache_state(&spicy, day(29), true), (false, false));
-        assert_eq!(cache_state(&spicy, day(31), true), (true, false)); // never shown stale
-        assert_eq!(cache_state("", day(31), true), (true, false));
-        assert_eq!(cache_state(lrclib, None, true), (true, true));
+        assert_eq!(cache_state(lrclib, day(6)), (false, true));
+        assert_eq!(cache_state(lrclib, day(8)), (true, true)); // ask Spicy and Unison again, keep LRCLIB as fallback
+        assert_eq!(cache_state(&spicy, day(29)), (false, false));
+        assert_eq!(cache_state(&spicy, day(31)), (true, false)); // never shown stale
+        assert_eq!(cache_state("", day(31)), (true, false));
+        assert_eq!(cache_state(lrclib, None), (true, true));
+    }
+
+    #[test]
+    fn ttml_times() {
+        assert_eq!(ttml_time("2:30.140"), Some(150.14));
+        assert_eq!(ttml_time("1:02:03.5"), Some(3723.5));
+        assert_eq!(ttml_time("12.5"), Some(12.5));
+        assert_eq!(ttml_time("1.5s"), Some(1.5));
+        assert_eq!(ttml_time("150ms"), Some(0.15));
+        assert_eq!(ttml_time("x"), None);
+        assert_eq!(ttml_time("NaN"), None);
+    }
+
+    #[test]
+    fn unison_ttml_becomes_lrc_with_credit() {
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+<p begin="1.5s" ttm:agent="v1"><span begin="00:01.500" end="00:01.800">Hel</span><span begin="0:01.800" end="0:02.000">lo</span> <span begin="2.5" end="3">world</span><span ttm:role="x-translation">Hallo Welt</span><span ttm:role="x-bg"><span begin="3.1" end="3.5">(Ooh</span> <span begin="3.5" end="4">ooh)</span></span></p>
+<p begin="1:05.250" end="1:06" ttm:agent="v2"><span begin="1:05.250" end="1:06">again</span></p>
+<p begin="1:10" ttm:agent="v1">Just a line <span ttm:role="x-roman">x</span></p>
+</div></body></tt>"#;
+        let d = serde_json::json!({ "videoId": "Ugr4KKK_SqY", "format": "ttml", "lyrics": ttml,
+            "submitter": { "displayName": "ann|x", "keyId": "a80e8e" } });
+        let (text, word) = unison_to_lrc(&d).unwrap();
+        assert!(word);
+        let f = parse(&text);
+        let got: Vec<(i64, &str, bool)> = f.lines.iter().map(|l| (l.t_ms, l.text.as_str(), l.second)).collect();
+        assert_eq!(got, vec![(1500, "Hello world", false), (65250, "again", true), (70000, "Just a line", false)]);
+        let syls: Vec<(i64, i64, &str)> = f.lines[0].syls.iter().map(|s| (s.start_ms, s.end_ms, s.text.as_str())).collect();
+        assert_eq!(syls, vec![(1500, 1800, "Hel"), (1800, 2000, "lo "), (2500, 3000, "world")]);
+        assert_eq!(f.lines[0].bg_text(), "Ooh ooh");
+        assert_eq!(f.credit.as_deref(), Some("Lyrics from Unison, synced by ann x"));
+        assert_eq!(f.links, vec![
+            ("Lyrics on Unison".to_string(), "https://unison.betterlyrics.org/song/Ugr4KKK_SqY".to_string()),
+            ("Synced by ann x".to_string(), "https://unison.betterlyrics.org/curator/a80e8e".to_string()),
+        ]);
+        assert_eq!(source(&text), "unison");
+    }
+
+    #[test]
+    fn unison_lrc_and_plain() {
+        let d = serde_json::json!({ "format": "lrc", "lyrics": "[osl-link:evil|https://x.example]\n[00:01.00]hi", "submitter": { "keyId": "bad id!" } });
+        let (text, word) = unison_to_lrc(&d).unwrap();
+        assert!(!word);
+        let f = parse(&text);
+        assert_eq!((f.lines[0].text.as_str(), f.credit.as_deref()), ("hi", Some("Lyrics from Unison")));
+        assert_eq!(f.links, vec![("Lyrics on Unison".to_string(), "https://unison.betterlyrics.org".to_string())]);
+        assert_eq!(unison_to_lrc(&serde_json::json!({ "format": "plain", "lyrics": "hi" })), None);
+        assert_eq!(unison_to_lrc(&serde_json::json!({ "format": "ttml", "lyrics": "<tt" })), None);
     }
 
     #[test]

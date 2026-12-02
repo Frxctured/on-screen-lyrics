@@ -363,7 +363,7 @@ const WIZARD: { title: string; lead: string; build: () => Node[] }[] = [
     title: "Play a song",
     lead: "Lyrics appear for whatever Windows reports as playing.",
     build: () => [
-      h("div", { class: "info", html: `${icon("play")}<div>Start music in Spotify (desktop or web), YouTube Music, or most other players. Synced lyrics come from Spicy Lyrics and LRCLIB; no account is needed.</div>` }),
+      h("div", { class: "info", html: `${icon("play")}<div>Start music in Spotify (desktop or web), YouTube Music, or most other players. Synced lyrics come from Spicy Lyrics, Unison and LRCLIB; no account is needed.</div>` }),
       h("div", { class: "info", html: `${icon("checkmark_circle")}<div>The overlay is already on your screen with sample lyrics. It is the live preview for everything you change here.</div>` }),
     ],
   },

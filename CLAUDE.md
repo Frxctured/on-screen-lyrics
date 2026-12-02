@@ -31,7 +31,7 @@ Cargo workspace with three members (`spike/`, `spike2/` are excluded throwaway p
 - **`app`**: the overlay and tray, one Win32 process.
   - `main.rs`: window, tray, wndproc, timers, preview mode, WGC screen capture for the glass blur.
   - `gfx.rs`: Direct2D/DirectWrite/DirectComposition renderer (text layers, word wipe, glow, glass, fades).
-  - `media.rs`: now playing from Windows SMTC. `lyrics.rs`: lookup + on-disk cache (Spicy Lyrics word-synced, then LRCLIB, then Spicy line-synced). `lrc.rs`: parsing. `profanity.rs`: masking from `profanity.txt`.
+  - `media.rs`: now playing from Windows SMTC. `lyrics.rs`: lookup + on-disk cache (word-synced from Spicy Lyrics, then Unison; then LRCLIB; then line-synced from Spicy, then Unison; Unison TTML is converted to LRC there). `lrc.rs`: parsing. `profanity.rs`: masking from `profanity.txt`.
 - **`settings`**: Tauri 2 + vanilla TypeScript (`src/main.ts`). Rust side in `settings/src-tauri/src/lib.rs` exposes commands that call `lyrics-core`.
 
 ### Settings app and overlay talk over `WM_COPYDATA`
@@ -42,7 +42,7 @@ The renderer draws on demand (line change, animation, capture frame, settings ch
 
 ## Constraints
 
-- **Spicy Lyrics key:** `app/build.rs` bakes `SL_PK` (env var or repo `.env`) into the binary. Without it the app uses LRCLIB only. The build refuses a secret key (`sl_sk_`). Never commit `.env` or a secret key.
+- **Spicy Lyrics key:** `app/build.rs` bakes `SL_PK` (env var or repo `.env`) into the binary. Without it the app uses Unison and LRCLIB only. The build refuses a secret key (`sl_sk_`). Never commit `.env` or a secret key.
 - **Version bump** touches: `app/Cargo.toml` (package and the `lyrics-core` dep), `core/Cargo.toml`, `settings/src-tauri/Cargo.toml`, `settings/package.json`, `settings/src-tauri/tauri.conf.json`, plus both lockfiles.
 - **Release:** `.github/workflows/release.yml` runs on a `v*` tag push. It needs the `SL_PK` repo secret, tests, builds both exes and attaches the NSIS installer (`settings/src-tauri/hooks.nsh` kills the overlay on upgrade and uninstall) to a GitHub release.
 - **Profanity list:** `app/profanity.txt`, one lowercase word per line, trailing `*` matches longer words, whole-word matching. A test checks the format.
