@@ -1,0 +1,41 @@
+# Runs the tests and checks that both programs build, on every push to main and every pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: settings/package-lock.json
+
+      # SL_PK stays unset: the build allows an empty key (LRCLIB only).
+      - name: Test
+        run: cargo test -p app -p lyrics-core
+
+      # Type-checks the TypeScript and creates dist, which tauri::generate_context! needs.
+      - name: Build settings frontend
+        working-directory: settings
+        run: |
+          npm ci
+          npm run build
+
+      # tauri-build requires the bundled overlay exe to exist; an empty placeholder is enough for a check.
+      - name: Check settings app
+        shell: pwsh
+        run: |
+          New-Item -Force target/release/OnScreenLyrics.exe | Out-Null
+          cargo check -p settings-app

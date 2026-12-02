@@ -18,6 +18,12 @@ Synced lyrics for whatever is playing, drawn as a transparent, click-through ove
 | `settings` | Settings window and setup wizard (Tauri 2, TypeScript) |
 | `docs` | Design notes |
 
+## Install
+
+Download `OnScreenLyrics-...-setup.exe` from the latest [release](../../releases/latest) and run it. It installs for the current user without admin rights and adds a Start menu entry that opens Settings. The first start opens the setup wizard.
+
+The installer is unsigned, so SmartScreen shows "More info", then "Run anyway".
+
 ## Build
 
 Requires Rust (MSVC) and Node.
@@ -27,7 +33,7 @@ cargo build --release -p app
 cd settings && npm install && npm run tauri build -- --no-bundle
 ```
 
-Run `target/release/OnScreenLyrics.exe`. The first start opens the setup wizard.
+Run `target/release/OnScreenLyrics.exe`. To build the installer instead, run `npm run tauri build -- --bundles nsis` in `settings/` after the overlay build; it lands in `target/release/bundle/nsis/`.
 
 ### Spicy Lyrics key (optional)
 

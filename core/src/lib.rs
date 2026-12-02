@@ -93,6 +93,21 @@ pub enum Profanity {
     FirstLast,
 }
 
+/// Which media session the overlay follows.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Follow {
+    /// The current session if it plays, else the first one that plays.
+    #[default]
+    Auto,
+    /// Whatever Windows calls the current session.
+    Current,
+    /// `follow_app` while it plays, else like Auto.
+    Prefer,
+    /// Only `follow_app`, even when paused.
+    Only,
+}
+
 /// Background vocal lines use the other-lines font size times this.
 pub const BG_SCALE: f32 = 0.8;
 
@@ -234,6 +249,16 @@ pub struct Settings {
     pub allow_capture: bool,
     pub autostart: bool,
     pub setup_done: bool,
+    /// Device name of the monitor to draw on, such as `\\.\DISPLAY2`. Empty (or not connected) means the primary one.
+    pub monitor: String,
+    #[serde(deserialize_with = "or_default")]
+    pub follow: Follow,
+    /// `SourceAppUserModelId` of the player for `Prefer` and `Only`.
+    pub follow_app: String,
+    /// Hide the lyrics while a fullscreen app covers the overlay's monitor.
+    pub hide_in_fullscreen: bool,
+    /// Ask GitHub once a day whether a newer release is out.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -259,6 +284,11 @@ impl Default for Settings {
             allow_capture: false,
             autostart: false,
             setup_done: false,
+            monitor: String::new(),
+            follow: Follow::Auto,
+            follow_app: String::new(),
+            hide_in_fullscreen: true,
+            check_updates: true,
         }
     }
 }
@@ -346,6 +376,8 @@ impl Settings {
         p.offset_x = clampf(p.offset_x, -max_off, max_off);
         p.offset_y = clampf(p.offset_y, -max_off, max_off);
         p.width = clampf(p.width, if p.unit == Unit::Px { 200.0 } else { 10.0 }, max_w);
+        self.monitor = self.monitor.chars().take(64).collect(); // not `truncate`: that panics inside a multi-byte char
+        self.follow_app = self.follow_app.chars().take(256).collect();
         self.lines_before = self.lines_before.min(4);
         self.lines_after = self.lines_after.min(4);
         let f = &mut self.font;
@@ -584,6 +616,52 @@ mod tests {
         assert_eq!((s.align, s.align_after, s.highlight), (Align::Center, Align::Center, Highlight::Word));
         assert_eq!((s.position.anchor, s.position.unit, s.position.width), (Anchor::BottomCenter, Unit::Percent, 50.0));
         assert_eq!((s.profanity, s.lines_after, s.style.active_color.as_str()), (Profanity::First, 3, "#FF0000"));
+    }
+
+    #[test]
+    fn monitor_defaults_to_primary_and_is_truncated() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.monitor, "");
+        let mut s = Settings { monitor: "D".repeat(500), ..Settings::default() };
+        s.sanitize();
+        assert_eq!(s.monitor.len(), 64);
+        s.monitor = "é".repeat(100);
+        s.sanitize();
+        assert_eq!(s.monitor.chars().count(), 64);
+    }
+
+    #[test]
+    fn follow_defaults_to_auto_and_is_sanitized() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!((s.follow, s.follow_app.as_str()), (Follow::Auto, ""));
+        let s: Settings = serde_json::from_str(r#"{"follow":"nope"}"#).unwrap();
+        assert_eq!(s.follow, Follow::Auto);
+        let s: Settings = serde_json::from_str(r#"{"follow":"prefer"}"#).unwrap();
+        assert_eq!(s.follow, Follow::Prefer);
+        assert_eq!(serde_json::to_string(&Follow::Only).unwrap(), r#""only""#);
+        let mut s = Settings { follow_app: "é".repeat(500), ..Settings::default() };
+        s.sanitize();
+        assert_eq!(s.follow_app.chars().count(), 256);
+    }
+
+    #[test]
+    fn hide_in_fullscreen_defaults_on() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.hide_in_fullscreen);
+        let s: Settings = serde_json::from_str(r#"{"hide_in_fullscreen":false}"#).unwrap();
+        assert!(!s.hide_in_fullscreen);
+        // A bool needs no clamping; a non-bool value must not survive loading.
+        assert!(serde_json::from_str::<Settings>(r#"{"hide_in_fullscreen":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn check_updates_defaults_on() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert!(s.check_updates);
+        let s: Settings = serde_json::from_str(r#"{"check_updates":false}"#).unwrap();
+        assert!(!s.check_updates);
+        // A bool needs no clamping; a non-bool value must not survive loading.
+        assert!(serde_json::from_str::<Settings>(r#"{"check_updates":"x"}"#).is_err());
     }
 
     #[test]

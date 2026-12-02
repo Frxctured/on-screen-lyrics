@@ -72,6 +72,43 @@ async fn list_fonts() -> Result<Vec<String>, String> {
     }
 }
 
+/// Connected monitors as `{ name, label }`. `name` is the `\\.\DISPLAYn` device name the overlay matches on.
+#[tauri::command]
+fn list_monitors(app: tauri::AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let primary = app.primary_monitor().map_err(|e| e.to_string())?.and_then(|m| m.name().cloned());
+    let monitors = app.available_monitors().map_err(|e| e.to_string())?;
+    Ok(monitors
+        .iter()
+        .filter_map(|m| {
+            let name = m.name()?;
+            let num = name.trim_start_matches(r"\\.\DISPLAY");
+            let star = if primary.as_ref() == Some(name) { " (primary)" } else { "" };
+            Some(serde_json::json!({ "name": name, "label": format!("Display {num} — {}×{}{star}", m.size().width, m.size().height) }))
+        })
+        .collect())
+}
+
+/// "Spotify.exe" -> "Spotify", "Pkg.Name_hash!App" -> "Pkg.Name", "MSEdge" -> "MSEdge".
+fn app_label(id: &str) -> String {
+    let base = id.split(['!', '_']).next().unwrap_or(id);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    if base.is_empty() { id.to_string() } else { base.to_string() }
+}
+
+/// Players with a media session right now as `{ id, label }`; `id` is the `SourceAppUserModelId` the overlay matches on.
+/// Async so the blocking WinRT calls run off the main thread.
+#[tauri::command]
+async fn list_media_apps() -> Result<Vec<serde_json::Value>, String> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().and_then(|o| o.join()).map_err(|e| e.to_string())?;
+    let mut ids: Vec<String> = mgr.GetSessions().map_err(|e| e.to_string())?.into_iter().filter_map(|s| s.SourceAppUserModelId().ok()).map(|h| h.to_string()).collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids.iter().map(|id| serde_json::json!({ "id": id, "label": app_label(id) })).collect())
+}
+
 /// Adds or removes the overlay from the current user's Windows startup list.
 #[tauri::command]
 fn set_autostart(enabled: bool) -> Result<(), String> {
@@ -141,7 +178,20 @@ pub fn run() {
                 ipc::send(ipc::CMD_PREVIEW_OFF, &[]);
             }
         })
-        .invoke_handler(tauri::generate_handler![default_settings, get_settings, update_settings, apply_preset, list_fonts, set_autostart, show_window, close_app])
+        .invoke_handler(tauri::generate_handler![default_settings, get_settings, update_settings, apply_preset, list_fonts, list_monitors, list_media_apps, set_autostart, show_window, close_app])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_label;
+
+    #[test]
+    fn labels_from_aumid() {
+        assert_eq!(app_label("Spotify.exe"), "Spotify");
+        assert_eq!(app_label("MSEdge"), "MSEdge");
+        assert_eq!(app_label("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "Microsoft.ZuneMusic");
+        assert_eq!(app_label("!App"), "!App");
+    }
 }

@@ -64,22 +64,24 @@ fn cache_file(t: &Track) -> Option<PathBuf> {
 static SPICY_BLOCKED_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// `Ok(None)`: the service answered "not found". `Err`: network or server trouble, so the result must not be cached.
-fn get<T: serde::de::DeserializeOwned>(url: &str, q: &[(&str, &str)], bearer: Option<&str>) -> Result<Option<T>, ()> {
+pub(crate) fn get<T: serde::de::DeserializeOwned>(url: &str, q: &[(&str, &str)], bearer: Option<&str>) -> Result<Option<T>, ()> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(8)))
         .http_status_as_error(false)
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
         .build()
         .into();
-    let mut req = agent.get(url).header("User-Agent", "OnScreenLyrics/0.1");
+    let mut req = agent.get(url).header("User-Agent", concat!("OnScreenLyrics/", env!("CARGO_PKG_VERSION")));
     if let Some(k) = bearer {
         req = req.header("Authorization", format!("Bearer {k}"));
     }
     for (k, v) in q {
         req = req.query(k, v);
     }
-    let mut resp = match req.call() { Ok(r) => r, Err(e) => { eprintln!("request error {url}: {e}"); return Err(()) } };
-    match resp.status().as_u16() {
+    let mut resp = match req.call() { Ok(r) => r, Err(e) => { eprintln!("request error {url}: {e}"); crate::dlog(&format!("GET {url} failed: {e}")); return Err(()) } };
+    let status = resp.status().as_u16();
+    crate::dlog(&format!("GET {url} -> {status}")); // never the query or the key
+    match status {
         200 => {}
         404 => return Ok(None),
         429 if bearer.is_some() => {
@@ -95,17 +97,21 @@ fn get<T: serde::de::DeserializeOwned>(url: &str, q: &[(&str, &str)], bearer: Op
 fn lrclib(t: &Track) -> Result<Option<String>, ()> {
     let dur = t.duration_s.to_string();
     let q = [("artist_name", t.artist.as_str()), ("track_name", t.title.as_str()), ("album_name", t.album.as_str()), ("duration", dur.as_str())];
-    if let Some(s) = get::<Hit>("https://lrclib.net/api/get", &q, None)?.and_then(|h| h.synced_lyrics) {
+    let got = get::<Hit>("https://lrclib.net/api/get", &q, None)?;
+    crate::dlog(&format!("lrclib get: {}", match &got { None => "not found", Some(h) if h.synced_lyrics.is_some() => "synced lyrics", Some(_) => "found, no synced lyrics" }));
+    if let Some(s) = got.and_then(|h| h.synced_lyrics) {
         return Ok(Some(s));
     }
     // Fall back to search, preferring the closest duration.
-    let hits = get::<Vec<Hit>>("https://lrclib.net/api/search", &[("track_name", t.title.as_str()), ("artist_name", t.artist.as_str())], None)?;
-    Ok(hits
-        .unwrap_or_default()
+    let hits = get::<Vec<Hit>>("https://lrclib.net/api/search", &[("track_name", t.title.as_str()), ("artist_name", t.artist.as_str())], None)?.unwrap_or_default();
+    let n = hits.len();
+    let best = hits
         .into_iter()
         .filter(|h| h.synced_lyrics.is_some() && h.duration.is_some_and(|d| (d - t.duration_s as f64).abs() <= 5.0))
         .min_by_key(|h| ((h.duration.unwrap_or(0.0) - t.duration_s as f64).abs() * 1000.0) as i64)
-        .and_then(|h| h.synced_lyrics))
+        .and_then(|h| h.synced_lyrics);
+    crate::dlog(&format!("lrclib search: {n} hits, synced match within 5 s: {}", best.is_some()));
+    Ok(best)
 }
 
 /// Searches Spicy Lyrics and returns the lyrics as LRC text with credit tags plus whether they have word timings, or
@@ -115,17 +121,22 @@ fn spicy(t: &Track) -> Result<Option<(String, bool)>, ()> {
         return Ok(None);
     }
     if SPICY_BLOCKED_UNTIL.lock().unwrap().is_some_and(|u| Instant::now() < u) {
+        crate::dlog("spicy: rate limited, skipped");
         return Err(()); // rate limited: not a "no lyrics" answer, so nothing gets cached
     }
     let dur = t.duration_s.to_string();
     let q = [("title", t.title.as_str()), ("artist", t.artist.as_str()), ("album", t.album.as_str()), ("duration", dur.as_str()), ("limit", "1")];
     let q: Vec<_> = q.into_iter().filter(|(_, v)| !v.is_empty()).collect(); // an empty parameter is a 400
+    crate::dlog(&format!("spicy search: {q:?}"));
     let Some(search) = get::<Value>("https://api.spicylyrics.org/v1/tracks/search", &q, Some(SPICY_KEY))? else { return Ok(None) };
     // Only `exact` is safe to take automatically: another version of a song has different timings.
     let first = &search["Body"]["results"][0];
+    crate::dlog(&if first.is_null() { "spicy top result: no results".to_string() } else { format!("spicy top result: {}", first.to_string().chars().take(300).collect::<String>()) });
     let Some(id) = first["id"].as_str().filter(|_| first["tier"] == "exact") else { return Ok(None) };
     let Some(lyrics) = get::<Value>(&format!("https://api.spicylyrics.org/v1/lyrics/{id}"), &[], Some(SPICY_KEY))? else { return Ok(None) };
-    Ok(spicy_to_lrc(&lyrics["Body"]))
+    let r = spicy_to_lrc(&lyrics["Body"]);
+    crate::dlog(match &r { Some((_, true)) => "spicy lyrics: word timing", Some((_, false)) => "spicy lyrics: line timing", None => "spicy lyrics: none usable (static or empty)" });
+    Ok(r)
 }
 
 fn stamp_body(secs: f64) -> String {
@@ -242,22 +253,42 @@ fn cache_state(s: &str, age: Option<Duration>, spicy_on: bool) -> (bool, bool) {
     (age.is_none_or(|a| a >= max), lrclib)
 }
 
+/// Where cached or picked LRC text came from, for the debug log.
+fn source(s: &str) -> &'static str {
+    if s.is_empty() { "no lyrics" } else if s.contains(CREDIT_TAG) { "spicy" } else { "lrclib" }
+}
+
+/// Deletes the cached result for a track so the next `fetch` looks it up again.
+pub(crate) fn forget(t: &Track) {
+    if let Some(p) = cache_file(t) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 /// Cached lookup. An empty cache file means no source had synced lyrics.
 pub fn fetch(t: &Track) -> Found {
+    crate::dlog(&format!("lookup: {t:?}"));
     let cache = cache_file(t);
     let mut stale = None;
     if let Some(p) = &cache {
         let age = std::fs::metadata(p).and_then(|m| m.modified()).ok().map(|m| SystemTime::now().duration_since(m).unwrap_or_default());
         if let Ok(s) = std::fs::read_to_string(p) {
             match cache_state(&s, age, !SPICY_KEY.is_empty()) {
-                (false, _) => return parse(&s),
+                (false, _) => {
+                    crate::dlog(&format!("cache hit: {}", source(&s)));
+                    return parse(&s);
+                }
                 (true, true) => stale = Some(s),
                 (true, false) => {}
             }
         }
     }
     // Temporary failure: show the old LRCLIB lyrics if there are any, and retry next time the song plays.
-    let Some((text, keep)) = pick(spicy(t), || lrclib(t)) else { return stale.map(|s| parse(&s)).unwrap_or_default() };
+    let Some((text, keep)) = pick(spicy(t), || lrclib(t)) else {
+        crate::dlog("pick: temporary failure, not cached");
+        return stale.map(|s| parse(&s)).unwrap_or_default();
+    };
+    crate::dlog(&format!("pick: {}, {}", source(&text), if keep && cache.is_some() { "cached" } else { "not cached" }));
     if let (Some(p), true) = (cache, keep) {
         let _ = std::fs::write(p, &text);
     }

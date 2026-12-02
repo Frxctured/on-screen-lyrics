@@ -7,6 +7,8 @@ let S: any; // current settings
 let BASE: any; // what the current preset (and the app defaults for non-look settings) would give, used for per-setting reset
 let DEFAULTS: any;
 let fonts: string[] = [];
+let monitors: { name: string; label: string }[] = [];
+let mediaApps: { id: string; label: string }[] = [];
 
 const CURATED = [
   "Segoe UI Variable Display", "Segoe UI", "Bahnschrift", "Arial", "Arial Black", "Verdana", "Trebuchet MS", "Tahoma",
@@ -173,7 +175,7 @@ function positionRows(): Node[] {
     rebaseUnits();
   });
   return [
-    anchorPicker(), units,
+    monitorRow(), anchorPicker(), units,
     ...alignRows(),
     sliderRow("Horizontal offset", "Distance from the edge, or from the centre on a centred anchor.", "position.offset_x", pct ? -50 : -1000, pct ? 50 : 1000, pct ? 0.5 : 1, pct ? "%" : "px"),
     sliderRow("Vertical offset", undefined, "position.offset_y", pct ? -50 : -1000, pct ? 50 : 1000, pct ? 0.5 : 1, pct ? "%" : "px"),
@@ -216,6 +218,36 @@ function secondVoiceRow() {
 /** Unit changes make the baseline values meaningless; use the current ones so reset buttons stay hidden. */
 function rebaseUnits() {
   BASE.position = JSON.parse(JSON.stringify(S.position));
+}
+
+function monitorRow() {
+  const sel = h("select");
+  sel.setAttribute("aria-label", "Monitor");
+  sel.append(h("option", { value: "", textContent: "Primary monitor", selected: S.monitor === "" }));
+  if (S.monitor !== "" && !monitors.some((m) => m.name === S.monitor)) sel.append(h("option", { value: S.monitor, textContent: `${S.monitor} (not connected)`, selected: true }));
+  monitors.forEach((m) => sel.append(h("option", { value: m.name, textContent: m.label, selected: m.name === S.monitor })));
+  sel.onchange = () => { S.monitor = sel.value; touch(true); };
+  return row("Monitor", "Where the lyrics are shown. Falls back to the primary monitor if this one is unplugged.", sel);
+}
+
+function playerRows(): Node[] {
+  const rows: Node[] = [
+    segRow<"auto" | "current" | "prefer" | "only">(
+      "Follow",
+      "Auto keeps the player Windows picked while it plays, and switches to one that plays when it pauses. Windows always uses the player Windows picked. Prefer and Only use the app below.",
+      [["auto", "Auto"], ["current", "Windows"], ["prefer", "Prefer"], ["only", "Only"]], () => S.follow, (v) => { S.follow = v; },
+    ),
+  ];
+  if (S.follow === "prefer" || S.follow === "only") {
+    const sel = h("select");
+    sel.setAttribute("aria-label", "Player");
+    if (S.follow_app === "") sel.append(h("option", { value: "", textContent: "Choose a player", selected: true }));
+    else if (!mediaApps.some((a) => a.id === S.follow_app)) sel.append(h("option", { value: S.follow_app, textContent: `${S.follow_app} (not running)`, selected: true }));
+    mediaApps.forEach((a) => sel.append(h("option", { value: a.id, textContent: a.label, selected: a.id === S.follow_app })));
+    sel.onchange = () => { S.follow_app = sel.value; touch(true); };
+    rows.push(row("Player", "Players that are playing or paused right now. Start the player to see it here.", sel));
+  }
+  return rows;
 }
 
 function fontRow() {
@@ -273,9 +305,11 @@ const PAGES: Page[] = [
   {
     id: "general", title: "General", icon: "settings",
     build: () => [
-      group("Timing", sliderRow("Sync offset", "Positive values show each line earlier. Use it if lyrics feel late.", "sync_offset_ms", -3000, 3000, 50, "ms")),
+      group("Timing", sliderRow("Sync offset", "Positive values show each line earlier. Use it if lyrics feel late.", "sync_offset_ms", -3000, 3000, 10, "ms")),
+      group("Player", ...playerRows()),
       group("Content", segRow<"off" | "first" | "first-last">("Profanity filter", "Masks swear words from a built-in list.", [["off", "Off"], ["first", "f***"], ["first-last", "f**k"]], () => S.profanity, (v) => { S.profanity = v; })),
       group("Startup and privacy", ...startupRows()),
+      group("Updates", switchRow("Check for updates", "Asks GitHub once a day whether a new version is out.", () => S.check_updates, (v) => { S.check_updates = v; })),
       group("Reset", row("Reset all settings", "Restores the defaults and keeps your setup as completed.", resetButton())),
     ],
   },
@@ -307,6 +341,7 @@ function startupRows(): Node[] {
       "Off: the overlay is invisible in screenshots, recordings and screen sharing. On: it shows up in them, and glass blur is turned off because it would blur itself.",
       () => S.allow_capture, (v) => { S.allow_capture = v; }, true,
     ),
+    switchRow("Hide over fullscreen apps", "Games and fullscreen videos. Turn off to keep lyrics on top of everything.", () => S.hide_in_fullscreen, (v) => { S.hide_in_fullscreen = v; }),
   ];
 }
 
@@ -396,6 +431,8 @@ async function start() {
   // Wait one frame so the first paint is done before the window appears.
   requestAnimationFrame(() => invoke("show_window"));
   touch(false); // show the overlay preview right away
+  try { monitors = await invoke("list_monitors"); render(); } catch (e) { console.error(e); }
+  try { mediaApps = await invoke("list_media_apps"); render(); } catch (e) { console.error(e); }
   // Font scan is slow; fill the dropdown once it arrives.
   try { fonts = await invoke("list_fonts"); render(); } catch (e) { console.error(e); }
 }
