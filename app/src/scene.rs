@@ -59,6 +59,46 @@ pub fn line_align(s: &Settings, group: Group, second: bool) -> Align {
     if second { a.mirrored() } else { a }
 }
 
+/// `text` broken into rows that start at the byte offsets `starts` (where the big look's rows start), so a line's
+/// small look has exactly the rows of its big one. Wrapping each on its own goes wrong: the big look is usually
+/// bolder, so a word that fits on a small row drops to the next big one, and the words jump as the line becomes
+/// current. Whitespace before a break is dropped.
+pub fn break_at(text: &str, starts: &[usize]) -> String {
+    let mut out = String::with_capacity(text.len() + starts.len());
+    let mut prev = 0;
+    for &s in starts {
+        if s <= prev || s >= text.len() || !text.is_char_boundary(s) {
+            continue;
+        }
+        out.push_str(text[prev..s].trim_end());
+        out.push('\n');
+        prev = s;
+    }
+    out.push_str(&text[prev..]);
+    out
+}
+
+/// Byte offsets in `text` where rows start (after the first), from the rows' lengths in UTF-16 units (DirectWrite).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn utf16_row_starts(text: &str, lengths: &[usize]) -> Vec<usize> {
+    let mut ends = lengths.iter().take(lengths.len().saturating_sub(1)).scan(0, |at, l| {
+        *at += l;
+        Some(*at)
+    });
+    let mut next = ends.next();
+    let (mut out, mut units) = (Vec::new(), 0);
+    for (byte, c) in text.char_indices() {
+        while let Some(end) = next.filter(|&e| e <= units) {
+            if end > 0 && out.last() != Some(&byte) {
+                out.push(byte);
+            }
+            next = ends.next();
+        }
+        units += c.len_utf16();
+    }
+    out
+}
+
 /// Left edge of something `width` wide placed with `align` in a window `w` wide.
 pub fn line_x(align: Align, w: f32, width: f32) -> f32 {
     match align {
@@ -192,6 +232,25 @@ mod tests {
         assert_eq!(line_x(Align::Left, 900.0, 300.0), 12.0);
         assert_eq!(line_x(Align::Center, 900.0, 300.0), 300.0);
         assert_eq!(line_x(Align::Right, 900.0, 300.0), 588.0);
+    }
+
+    #[test]
+    fn utf16_rows_become_byte_offsets() {
+        // DirectWrite row lengths include the trailing space.
+        assert_eq!(utf16_row_starts("one two three", &[4, 4, 5]), vec![4, 8]);
+        assert_eq!(utf16_row_starts("one", &[3]), Vec::<usize>::new());
+        // 😀 is two UTF-16 units and four bytes; ñ is one unit and two bytes.
+        assert_eq!(utf16_row_starts("a😀 ñb c", &[4, 3, 1]), vec![6, 10]);
+        assert_eq!(utf16_row_starts("", &[]), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn rows_break_where_asked() {
+        assert_eq!(break_at("It's not the same place without you", &[32]), "It's not the same place without\nyou");
+        assert_eq!(break_at("goodbye-bye-bye", &[12]), "goodbye-bye-\nbye"); // inside a word: nothing dropped
+        assert_eq!(break_at("one two three", &[4, 8]), "one\ntwo\nthree");
+        assert_eq!(break_at("one two", &[]), "one two");
+        assert_eq!(break_at("añb c", &[2, 0, 99]), "añb c"); // not a char boundary, start, past the end
     }
 
     #[test]

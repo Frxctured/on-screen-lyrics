@@ -229,6 +229,16 @@ impl Gfx {
     /// Wrapped layout that shrinks (to 60 % at most) while it needs more than `MAX_ROWS` rows.
     /// `wrap` narrows the wrap width (fraction of the window), so a small line breaks where its big look does.
     fn layout(&mut self, text: &str, size: f32, weight: u16, wrap: f32, align: Align) -> Look {
+        self.layout_wrapped(text, size, weight, wrap, align, Wrap::WordOrGlyph)
+    }
+
+    /// A line's small look, with exactly the rows of its big look `big` (see `break_at`).
+    fn layout_like(&mut self, text: &str, size: f32, weight: u16, wrap: f32, align: Align, big: &Look) -> Look {
+        let starts: Vec<usize> = big.buf.layout_runs().skip(1).filter_map(|r| r.glyphs.iter().map(|g| g.start).min()).collect();
+        self.layout_wrapped(&break_at(text, &starts), size, weight, wrap, align, Wrap::None)
+    }
+
+    fn layout_wrapped(&mut self, text: &str, size: f32, weight: u16, wrap: f32, align: Align, mode: Wrap) -> Look {
         let maxw = (self.w as f32 - 2.0 * SIDE).max(50.0) * wrap;
         let family = match &self.family {
             Some(f) => Family::Name(f),
@@ -237,7 +247,7 @@ impl Gfx {
         let attrs = Attrs::new().family(family).weight(Weight(weight));
         let mut cur = size;
         let mut buf = Buffer::new(&mut self.fonts, Metrics::new(cur, cur * LINE_H));
-        buf.set_wrap(Wrap::WordOrGlyph);
+        buf.set_wrap(mode);
         buf.set_size(Some(maxw), None);
         buf.set_text(text, &attrs, Shaping::Advanced, Some(ct_align(align)));
         loop {
@@ -276,8 +286,8 @@ impl Gfx {
                 Some(v) => LineView { from: ease(&v, p), ..v },
                 None => {
                     let f = self.s.font.clone();
-                    let small = self.layout(text, f.inactive_size, f.inactive_weight, (f.inactive_size / f.active_size).min(1.0), align);
                     let big = self.layout(text, f.active_size, f.active_weight, 1.0, align);
+                    let small = self.layout_like(text, f.inactive_size, f.inactive_weight, (f.inactive_size / f.active_size).min(1.0), align, &big);
                     LineView { text: text.clone(), small, big, align, second: line.second, syls: Vec::new(), bg: None, from: [f32::NAN; 4], to: [0.0; 4], bmp: None }
                 }
             };
@@ -1079,6 +1089,33 @@ mod tests {
             g.render();
         }
         println!("window {}x{}: {:.2} ms per full frame", r.w, r.h, t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    }
+
+    /// Lists lines of the cached lyrics whose small and big looks wrap differently, with the user's settings:
+    /// `cargo test --release -p app -- --ignored wrap_mismatch --nocapture`.
+    #[test]
+    #[ignore]
+    fn wrap_mismatch() {
+        let s = lyrics_core::load();
+        let r = s.window_rect(2560, 1440);
+        let mut g = Gfx::new(&s, r.w, r.h);
+        let f = s.font.clone();
+        let rows = |l: &Look| l.buf.layout_runs().map(|r| r.glyphs.len()).collect::<Vec<_>>();
+        let words = |l: &Look| l.buf.layout_runs().map(|r| r.text[r.glyphs.first().map_or(0, |g| g.start)..r.glyphs.last().map_or(0, |g| g.end)].to_string()).collect::<Vec<_>>();
+        let (mut n, mut bad) = (0, 0);
+        for e in std::fs::read_dir(lyrics_core::cache_dir().unwrap()).unwrap().flatten() {
+            let file = crate::lrc::parse(&std::fs::read_to_string(e.path()).unwrap());
+            for line in &file {
+                n += 1;
+                let big = g.layout(&line.text, f.active_size, f.active_weight, 1.0, Align::Center);
+                let small = g.layout_like(&line.text, f.inactive_size, f.inactive_weight, (f.inactive_size / f.active_size).min(1.0), Align::Center, &big);
+                if rows(&small).len() != rows(&big).len() || words(&small) != words(&big) {
+                    bad += 1;
+                    println!("{:?}\n  small {:?}\n  big   {:?}", line.text, words(&small), words(&big));
+                }
+            }
+        }
+        println!("{bad} of {n} lines wrap differently (window {}x{})", r.w, r.h);
     }
 
     /// Writes a preview frame over a grey backdrop to $LY_PNG: `LY_PNG=/tmp/x.png cargo test -p app -- --ignored png`.

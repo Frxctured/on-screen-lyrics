@@ -506,8 +506,19 @@ impl Gfx {
         1.0 - (1.0 - p).powi(3) // ease-out cubic
     }
 
+    /// Byte offsets in `text` where the rows of `layout` (laid out from `text`) start, after the first.
+    unsafe fn row_starts(layout: &IDWriteTextLayout, text: &str) -> Result<Vec<usize>> {
+        unsafe {
+            let mut n = 0;
+            let _ = layout.GetLineMetrics(None, &mut n); // asks for the row count
+            let mut rows = vec![DWRITE_LINE_METRICS::default(); n as usize];
+            layout.GetLineMetrics(Some(&mut rows), &mut n)?;
+            Ok(utf16_row_starts(text, &rows.iter().map(|r| r.length as usize).collect::<Vec<_>>()))
+        }
+    }
+
     /// Wrapped layout that shrinks (to 60 % at most) while it needs more than `MAX_ROWS` rows.
-    /// `wrap` narrows the wrap width (fraction of the window), so a small line breaks where its big look does.
+    /// `wrap` narrows the wrap width (fraction of the window) for a small look.
     unsafe fn layout(&self, text: &str, fmt: &IDWriteTextFormat, size: f32, wrap: f32) -> Result<(IDWriteTextLayout, f32)> {
         unsafe {
             let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -551,8 +562,11 @@ impl Gfx {
                     Some(v) => LineView { from: ease(&v, p), ..v },
                     None => {
                         let f = &self.s.font;
-                        let (small, hs) = self.layout(text, &self.fmt_small, f.inactive_size, (f.inactive_size / f.active_size).min(1.0))?;
                         let (big, hb) = self.layout(text, &self.fmt_big, f.active_size, 1.0)?;
+                        // The small look gets exactly the big look's rows (see `break_at`), not a wrap of its own.
+                        let rows = break_at(text, &Self::row_starts(&big, text)?);
+                        let (small, hs) = self.layout(&rows, &self.fmt_small, f.inactive_size, (f.inactive_size / f.active_size).min(1.0))?;
+                        small.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                         for l in [&small, &big] {
                             l.SetTextAlignment(dwrite_align(align))?;
                         }
