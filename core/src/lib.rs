@@ -295,7 +295,7 @@ impl Default for Settings {
     }
 }
 
-pub const PRESETS: [&str; 4] = ["modern", "sleek", "bold", "minimal"];
+pub const PRESETS: [&str; 5] = ["modern", "sleek", "bold", "minimal", "glow"];
 
 fn clampf(v: f32, lo: f32, hi: f32) -> f32 {
     if v.is_finite() { v.clamp(lo, hi) } else { lo }
@@ -349,7 +349,20 @@ impl Settings {
                 0,
                 1,
             ),
+            // Cantarell is a Linux font; where it is missing the renderers fall back to the system's sans-serif.
+            "glow" => (
+                Font { family: "Cantarell".into(), ..Font::default() },
+                Style { outline_active: 0.0, outline_inactive: 0.0, ..Style::default() },
+                Blur { glass_enabled: false, ..Blur::default() },
+                1,
+                1,
+            ),
             _ => return None,
+        };
+        // The glow is otherwise the user's own (below); a preset built around it sets it.
+        let glow = match name {
+            "glow" => Some(("#FFFFFF".to_string(), 8.0, 0.7)),
+            _ => None,
         };
         s.font = font;
         // Second voice colour, fill softness and glow are the user's own choices, not part of a preset's look.
@@ -362,6 +375,9 @@ impl Settings {
             glow_opacity: mine.glow_opacity,
             ..style
         };
+        if let Some((color, size, opacity)) = glow {
+            (s.style.glow_color, s.style.glow_size, s.style.glow_opacity) = (color, size, opacity);
+        }
         s.blur = blur;
         s.lines_before = before;
         s.lines_after = after;
@@ -562,7 +578,8 @@ mod tests {
             let s = base.with_preset(name).unwrap();
             let st = &s.style;
             assert_eq!((st.second_voice_color.as_str(), st.wipe_softness), ("#12AB34", 0.0));
-            assert_eq!((st.glow_color.as_str(), st.glow_size, st.glow_opacity), ("#FF0000", 20.0, 0.5));
+            let glow = if name == "glow" { ("#FFFFFF", 8.0, 0.7) } else { ("#FF0000", 20.0, 0.5) };
+            assert_eq!((st.glow_color.as_str(), st.glow_size, st.glow_opacity), glow);
             assert_eq!((s.align, s.align_after, s.show_advanced), (Align::Right, Align::Left, true));
             assert_eq!((s.profanity, s.highlight, s.show_background), (Profanity::First, Highlight::Line, false));
             let mut clamped = s.clone();

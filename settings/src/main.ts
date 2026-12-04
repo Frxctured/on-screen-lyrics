@@ -26,6 +26,7 @@ const PRESETS: [string, string][] = [
   ["sleek", "Thin type, subtle shadow, no outline."],
   ["bold", "Large heavy type with a thick outline and two lines on each side."],
   ["minimal", "Small and quiet. No outline and no glass."],
+  ["glow", "No outline, a soft shadow and a white glow on the sung words."],
 ];
 const ANCHORS = ["top-left", "top-center", "top-right", "middle-left", "center", "middle-right", "bottom-left", "bottom-center", "bottom-right"];
 
