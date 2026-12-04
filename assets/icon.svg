@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- On Screen Lyrics app icon: three lyric lines, the current one mid-wipe. Source for every icon size
+       (scripts/icons.sh). -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b3f9e"/>
+      <stop offset="1" stop-color="#121433"/>
+    </linearGradient>
+    <linearGradient id="lit" gradientUnits="userSpaceOnUse" x1="152" y1="0" x2="600" y2="0">
+      <stop offset="0" stop-color="#7fe0ff"/>
+      <stop offset="1" stop-color="#ffffff"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-80%" width="160%" height="260%">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+    <!-- the wipe: sung up to x 560, with a soft edge like the overlay's -->
+    <linearGradient id="wipe" gradientUnits="userSpaceOnUse" x1="520" y1="0" x2="600" y2="0">
+      <stop offset="0" stop-color="#fff"/>
+      <stop offset="1" stop-color="#000"/>
+    </linearGradient>
+    <mask id="sung" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect width="1024" height="1024" fill="url(#wipe)"/>
+    </mask>
+  </defs>
+  <rect width="1024" height="1024" rx="228" fill="url(#bg)"/>
+  <!-- line before -->
+  <rect x="282" y="282" width="460" height="64" rx="32" fill="#fff" opacity=".32"/>
+  <!-- current line: unsung part dim, sung part lit with a glow -->
+  <rect x="152" y="450" width="720" height="124" rx="62" fill="#fff" opacity=".38"/>
+  <g filter="url(#glow)" opacity=".8">
+    <rect x="152" y="450" width="720" height="124" rx="62" fill="#7fe0ff" mask="url(#sung)"/>
+  </g>
+  <rect x="152" y="450" width="720" height="124" rx="62" fill="url(#lit)" mask="url(#sung)"/>
+  <!-- line after -->
+  <rect x="322" y="678" width="380" height="64" rx="32" fill="#fff" opacity=".32"/>
+</svg>

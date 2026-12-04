@@ -7,6 +7,9 @@ mod profanity;
 mod scene;
 mod update;
 
+/// The tray icon: 32x32 straight RGBA, rendered from assets/icon.svg by scripts/icons.sh.
+const TRAY_ICON: &[u8; 32 * 32 * 4] = include_bytes!("../../assets/tray-32.rgba");
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]

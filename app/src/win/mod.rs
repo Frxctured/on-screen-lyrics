@@ -396,19 +396,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// A round blue icon drawn in code; replace with a real icon asset when branding exists.
+/// The app icon for the tray (`TRAY_ICON`, straight RGBA turned into the BGRA a 32-bit icon wants).
 fn make_icon() -> HICON {
     const N: i32 = 32;
-    let mut bgra = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            let a = ((15.0 - d) * 255.0).clamp(0.0, 255.0) as u8; // anti-aliased edge
-            let t = y as f32 / N as f32;
-            bgra.extend_from_slice(&[(255.0 - 40.0 * t) as u8, (150.0 - 30.0 * t) as u8, (70.0 + 20.0 * t) as u8, a]);
-        }
-    }
+    let bgra: Vec<u8> = crate::TRAY_ICON.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
     let and_mask = vec![0u8; (N * N / 8) as usize];
     unsafe { CreateIcon(None, N, N, 1, 32, and_mask.as_ptr(), bgra.as_ptr()).unwrap_or_default() }
 }

@@ -43,20 +43,10 @@ fn item(label: impl Into<String>, enabled: bool, cmd: fn() -> Cmd) -> MenuItem<T
     StandardItem { label: label.into(), enabled, activate: Box::new(move |t: &mut Tray| t.send(cmd())), ..Default::default() }.into()
 }
 
-/// The same round blue icon the Windows tray draws, as ARGB32 in network byte order.
+/// The app icon (the same one the Windows tray shows), as ARGB32 in network byte order.
 fn icon() -> Icon {
-    const N: i32 = 32;
-    let mut data = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            let a = ((15.0 - d) * 255.0).clamp(0.0, 255.0) as u8; // anti-aliased edge
-            let t = y as f32 / N as f32;
-            data.extend_from_slice(&[a, (70.0 + 20.0 * t) as u8, (150.0 - 30.0 * t) as u8, (255.0 - 40.0 * t) as u8]);
-        }
-    }
-    Icon { width: N, height: N, data }
+    let data = crate::TRAY_ICON.chunks_exact(4).flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+    Icon { width: 32, height: 32, data }
 }
 
 impl ksni::Tray for Tray {

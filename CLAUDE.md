@@ -17,6 +17,7 @@ cargo test -p app profanity                        # single test / filter by nam
 scripts/wincheck.sh --workspace --tests --bins     # from Linux: type-check the Windows build (needs zig, llvm-windres)
 LY_PNG=/tmp/f.png cargo test -p app -- --ignored png   # Linux renderer: write a preview frame to a PNG
 cargo test --release -p app -- --ignored bench --nocapture   # Linux renderer: time a wipe frame
+scripts/icons.sh                                   # after editing assets/icon.svg: regenerate every icon (needs resvg, ImageMagick)
 ```
 
 Never build the settings app with plain `cargo build`: without the Tauri CLI's `custom-protocol` feature it loads the dev-server URL and the window stays blank (on Linux it never even appears).
