@@ -10,6 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 /// Spicy Lyrics publishable key (`sl_pk_...`), set by build.rs from `SL_PK`. Public by design: it ships in the app.
 /// Empty disables the source.
 const SPICY_KEY: &str = env!("SL_PK");
+
+pub fn has_spicy_key() -> bool {
+    !SPICY_KEY.is_empty()
+}
 /// Spicy Lyrics terms: stored responses must be refetched or dropped within 30 days. "No lyrics" uses the same age
 /// so songs that get lyrics later are found again.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);

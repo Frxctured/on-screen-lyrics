@@ -7,8 +7,11 @@ fn main() {
         let env = std::fs::read_to_string("../.env").ok()?;
         env.lines().find_map(|l| l.trim().strip_prefix("SL_PK=").map(|v| v.trim().trim_matches('"').to_string()))
     };
-    let key = std::env::var("SL_PK").ok().or_else(from_file).unwrap_or_default();
+    let key = std::env::var("SL_PK").ok().filter(|k| !k.is_empty()).or_else(from_file).unwrap_or_default();
     // Never let the secret key end up in a shipped binary.
     assert!(!key.starts_with("sl_sk_"), "SL_PK holds a secret key; it must be the publishable sl_pk_ key");
+    if key.is_empty() {
+        println!("cargo:warning=no SL_PK key (env var or .env): this build skips Spicy Lyrics and gets fewer word-synced lyrics");
+    }
     println!("cargo:rustc-env=SL_PK={key}");
 }

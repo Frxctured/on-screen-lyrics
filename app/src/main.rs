@@ -35,13 +35,24 @@ fn dlog(msg: &str) {
     }
 }
 
+/// Says so at startup when the build has no Spicy Lyrics key, since lyrics then quietly come out line-synced more often.
+fn warn_no_key() {
+    if !lyrics::has_spicy_key() {
+        let msg = "built without an SL_PK key: Spicy Lyrics is off, so lyrics come from Unison and LRCLIB only";
+        eprintln!("OnScreenLyrics: {msg}");
+        dlog(msg);
+    }
+}
+
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
+    warn_no_key();
     win::run()
 }
 
 #[cfg(target_os = "linux")]
 fn main() {
+    warn_no_key();
     if let Err(e) = linux::run() {
         log(&format!("{e:#}"));
         eprintln!("OnScreenLyrics: {e:#}");
