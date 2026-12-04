@@ -209,7 +209,9 @@ pub struct Blur {
 }
 impl Default for Blur {
     fn default() -> Self {
-        Self { line: 1.6, glass_enabled: true, glass_inside: 24.0, glass_outside: 0.0, glass_feather: 0.65, glass_padding: 36.0 }
+        // Off by default on Linux: there it is the compositor's blur, a hard-edged rectangle that (niri's default
+        // xray mode) shows the wallpaper, not the feathered capture of what is behind that Windows draws.
+        Self { line: 1.6, glass_enabled: cfg!(windows), glass_inside: 24.0, glass_outside: 0.0, glass_feather: 0.65, glass_padding: 36.0 }
     }
 }
 
@@ -449,10 +451,67 @@ impl Settings {
     }
 }
 
+/// Settings, lyrics cache and logs: `%LOCALAPPDATA%\OnScreenLyrics` on Windows, `$XDG_DATA_HOME/OnScreenLyrics`
+/// (default `~/.local/share/OnScreenLyrics`) elsewhere.
 pub fn data_dir() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OnScreenLyrics");
+    #[cfg(windows)]
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    #[cfg(not(windows))]
+    let base = match std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("HOME")?).join(".local/share"),
+    };
+    let p = base.join("OnScreenLyrics");
     std::fs::create_dir_all(&p).ok()?;
     Some(p)
+}
+
+/// Where looked-up lyrics are kept, one file per track.
+pub fn cache_dir() -> Option<PathBuf> {
+    Some(data_dir()?.join("cache"))
+}
+
+/// The app version that last told the user about clearing the cache (see `cache_notice`).
+fn notice_file() -> Option<PathBuf> {
+    Some(data_dir()?.join("cache-notice-version"))
+}
+
+/// Some(version) when this version is new since the user last cleared the cache or dismissed the notice, and there
+/// is a cache: lyrics saved by an older version may miss fixes in how they are read, so clearing may help.
+pub fn cache_notice(version: &str) -> Option<String> {
+    let seen = std::fs::read_to_string(notice_file()?).unwrap_or_default();
+    let cached = std::fs::read_dir(cache_dir()?).ok()?.next().is_some();
+    (seen.trim() != version && cached).then(|| version.to_string())
+}
+
+/// Hides the cache notice until the next version.
+pub fn dismiss_cache_notice(version: &str) {
+    if let Some(f) = notice_file() {
+        let _ = std::fs::write(f, version);
+    }
+}
+
+/// Deletes every cached lyric and hides the cache notice until the next version.
+pub fn clear_cache(version: &str) -> std::io::Result<()> {
+    dismiss_cache_notice(version);
+    match std::fs::remove_dir_all(cache_dir().ok_or_else(|| std::io::Error::other("no data folder"))?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Bus name prefix of MPRIS players (Linux now playing).
+pub const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+/// The id an MPRIS player is followed by (`Settings::follow_app` on Linux): its bus name without the prefix and
+/// without the per-launch instance suffix, so "Only this player" keeps working after a browser restart.
+/// `org.mpris.MediaPlayer2.firefox.instance_1_92` -> `firefox`, `...chromium.instance12345` -> `chromium`.
+pub fn mpris_player_id(bus_name: &str) -> String {
+    let id = bus_name.strip_prefix(MPRIS_PREFIX).unwrap_or(bus_name);
+    match id.find(".instance") {
+        Some(i) if i > 0 => id[..i].to_string(),
+        _ => id.to_string(),
+    }
 }
 
 pub fn settings_path() -> Option<PathBuf> {
@@ -672,36 +731,129 @@ mod tests {
     }
 
     #[test]
+    fn mpris_ids_drop_prefix_and_instance() {
+        assert_eq!(mpris_player_id("org.mpris.MediaPlayer2.firefox.instance_1_92"), "firefox");
+        assert_eq!(mpris_player_id("org.mpris.MediaPlayer2.chromium.instance12345"), "chromium");
+        assert_eq!(mpris_player_id("org.mpris.MediaPlayer2.spotify"), "spotify");
+        assert_eq!(mpris_player_id("spotify"), "spotify");
+    }
+
+    #[test]
     fn colour_parsing() {
         assert_eq!(rgb("#FF0000"), (1.0, 0.0, 0.0));
         assert_eq!(rgb("bad"), (1.0, 1.0, 1.0));
     }
 }
 
-/// Talking to the running overlay from the settings app (and dev tools) with `WM_COPYDATA`.
+/// Talking to the running overlay from the settings app (and dev tools): `WM_COPYDATA` on Windows, a Unix socket
+/// elsewhere. Both carry a command code and a payload (the settings JSON for `CMD_SETTINGS`).
 pub mod ipc {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA};
-    use windows::core::w;
-
     /// Full settings JSON: applies them and keeps the overlay in preview mode.
     pub const CMD_SETTINGS: usize = 1;
     /// Leave preview mode and reload settings from disk.
     pub const CMD_PREVIEW_OFF: usize = 2;
     /// Keeps preview mode alive without changing anything.
     pub const CMD_HEARTBEAT: usize = 3;
+    /// Look up the current track's lyrics again (sent after the cache is cleared).
+    pub const CMD_RETRY: usize = 4;
+    /// Bounded: the settings JSON is a few KB; anything larger is not ours.
+    pub const MAX_PAYLOAD: usize = 64 * 1024;
 
-    /// Returns false when the overlay is not running or did not answer in time.
-    pub fn send(code: usize, data: &[u8]) -> bool {
-        unsafe {
-            let Ok(hwnd) = FindWindowW(w!("OnScreenLyrics"), None) else { return false };
-            if hwnd == HWND::default() {
-                return false;
+    #[cfg(windows)]
+    pub use win::send;
+    #[cfg(unix)]
+    pub use unix::*;
+
+    #[cfg(windows)]
+    mod win {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA};
+        use windows::core::w;
+
+        /// Returns false when the overlay is not running or did not answer in time.
+        pub fn send(code: usize, data: &[u8]) -> bool {
+            unsafe {
+                let Ok(hwnd) = FindWindowW(w!("OnScreenLyrics"), None) else { return false };
+                if hwnd == HWND::default() {
+                    return false;
+                }
+                let cds = COPYDATASTRUCT { dwData: code, cbData: data.len() as u32, lpData: data.as_ptr() as *mut _ };
+                let mut result = 0usize;
+                SendMessageTimeoutW(hwnd, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut result)).0 != 0
             }
-            let cds = COPYDATASTRUCT { dwData: code, cbData: data.len() as u32, lpData: data.as_ptr() as *mut _ };
-            let mut result = 0usize;
-            SendMessageTimeoutW(hwnd, WM_COPYDATA, WPARAM(0), LPARAM(&cds as *const _ as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut result)).0 != 0
+        }
+    }
+
+    /// One message per connection: code (1 byte), payload length (u32 little-endian), payload. The overlay answers
+    /// with one byte once it has handled the message, so `send` can tell a running overlay from a stale socket.
+    #[cfg(unix)]
+    mod unix {
+        use super::MAX_PAYLOAD;
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        const TIMEOUT: Duration = Duration::from_secs(1);
+
+        /// `$XDG_RUNTIME_DIR/OnScreenLyrics.sock`, or the data folder when there is no runtime dir.
+        pub fn socket_path() -> Option<PathBuf> {
+            let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(crate::data_dir)?;
+            Some(dir.join("OnScreenLyrics.sock"))
+        }
+
+        /// Returns false when the overlay is not running or did not answer in time.
+        pub fn send(code: usize, data: &[u8]) -> bool {
+            let Some(path) = socket_path() else { return false };
+            let go = || -> std::io::Result<()> {
+                let mut s = UnixStream::connect(path)?;
+                s.set_read_timeout(Some(TIMEOUT))?;
+                s.set_write_timeout(Some(TIMEOUT))?;
+                let mut msg = Vec::with_capacity(5 + data.len());
+                msg.push(code as u8);
+                msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                msg.extend_from_slice(data);
+                s.write_all(&msg)?;
+                s.read_exact(&mut [0u8])
+            };
+            go().is_ok()
+        }
+
+        /// Reads one message from a connection the overlay accepted. None for anything malformed or too large.
+        pub fn read_message(s: &mut UnixStream) -> Option<(usize, Vec<u8>)> {
+            s.set_read_timeout(Some(TIMEOUT)).ok()?;
+            let mut head = [0u8; 5];
+            s.read_exact(&mut head).ok()?;
+            let len = u32::from_le_bytes(head[1..5].try_into().ok()?) as usize;
+            if len > MAX_PAYLOAD {
+                return None;
+            }
+            let mut data = vec![0u8; len];
+            s.read_exact(&mut data).ok()?;
+            Some((head[0] as usize, data))
+        }
+
+        /// Tells the sender the message was handled.
+        pub fn ack(s: &mut UnixStream) {
+            let _ = s.write_all(&[1]);
+        }
+
+        /// Binds the overlay's socket, which doubles as the single-instance lock: `Ok(None)` when another overlay
+        /// already answers on it. A socket left behind by a crashed overlay is replaced.
+        pub fn listen() -> std::io::Result<Option<UnixListener>> {
+            let path = socket_path().ok_or_else(|| std::io::Error::other("no runtime dir"))?;
+            match UnixListener::bind(&path) {
+                Ok(l) => Ok(Some(l)),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    if UnixStream::connect(&path).is_ok() {
+                        return Ok(None);
+                    }
+                    std::fs::remove_file(&path)?;
+                    UnixListener::bind(&path).map(Some)
+                }
+                Err(e) => Err(e),
+            }
         }
     }
 }

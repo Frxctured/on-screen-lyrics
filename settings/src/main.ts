@@ -9,13 +9,20 @@ let DEFAULTS: any;
 let fonts: string[] = [];
 let monitors: { name: string; label: string }[] = [];
 let mediaApps: { id: string; label: string }[] = [];
+let cacheNotice: string | null = null; // the new version, while the "clearing the cache may help" notice shows
+let cacheCleared = false;
+// Linux differs where the platform does: now playing comes from MPRIS, the glass is the compositor's blur, and
+// capture blocking is the compositor's job.
+const LINUX = !navigator.userAgent.includes("Windows");
 
 const CURATED = [
   "Segoe UI Variable Display", "Segoe UI", "Bahnschrift", "Arial", "Arial Black", "Verdana", "Trebuchet MS", "Tahoma",
   "Calibri", "Candara", "Georgia", "Cambria", "Consolas", "Impact", "Franklin Gothic Medium",
+  // Common on Linux; only installed ones are listed.
+  "Inter", "Noto Sans", "Cantarell", "Ubuntu", "Roboto", "Open Sans", "Fira Sans", "DejaVu Sans",
 ];
 const PRESETS: [string, string][] = [
-  ["modern", "Balanced, with a soft glass blur behind the text."],
+  ["modern", LINUX ? "Balanced: soft shadow and outline." : "Balanced, with a soft glass blur behind the text."],
   ["sleek", "Thin type, subtle shadow, no outline."],
   ["bold", "Large heavy type with a thick outline and two lines on each side."],
   ["minimal", "Small and quiet. No outline and no glass."],
@@ -234,8 +241,10 @@ function playerRows(): Node[] {
   const rows: Node[] = [
     segRow<"auto" | "current" | "prefer" | "only">(
       "Follow",
-      "Auto keeps the player Windows picked while it plays, and switches to one that plays when it pauses. Windows always uses the player Windows picked. Prefer and Only use the app below.",
-      [["auto", "Auto"], ["current", "Windows"], ["prefer", "Prefer"], ["only", "Only"]], () => S.follow, (v) => { S.follow = v; },
+      LINUX
+        ? "Auto keeps the player that last started playing while it plays, and switches to one that plays when it pauses. Last played always uses the player that last started playing. Prefer and Only use the app below."
+        : "Auto keeps the player Windows picked while it plays, and switches to one that plays when it pauses. Windows always uses the player Windows picked. Prefer and Only use the app below.",
+      [["auto", "Auto"], ["current", LINUX ? "Last played" : "Windows"], ["prefer", "Prefer"], ["only", "Only"]], () => S.follow, (v) => { S.follow = v; },
     ),
   ];
   if (S.follow === "prefer" || S.follow === "only") {
@@ -310,6 +319,7 @@ const PAGES: Page[] = [
       group("Content", segRow<"off" | "first" | "first-last">("Profanity filter", "Masks swear words from a built-in list.", [["off", "Off"], ["first", "f***"], ["first-last", "f**k"]], () => S.profanity, (v) => { S.profanity = v; })),
       group("Startup and privacy", ...startupRows()),
       group("Updates", switchRow("Check for updates", "Asks GitHub once a day whether a new version is out.", () => S.check_updates, (v) => { S.check_updates = v; })),
+      group("Lyrics cache", row("Clear lyrics cache", "Deletes saved lyrics so every song is looked up again. Try it when lyrics look wrong or after an update.", clearCacheButton())),
       group("Reset", row("Reset all settings", "Restores the defaults and keeps your setup as completed.", resetButton())),
     ],
   },
@@ -317,6 +327,14 @@ const PAGES: Page[] = [
 
 function glassRows(): Node[] {
   const b = S.blur;
+  if (LINUX) {
+    // The compositor draws the blur, so only on/off and the area are ours; strength is set in the compositor.
+    const dep = (r: HTMLElement) => { if (!b.glass_enabled) r.classList.add("off"); return r; };
+    return [
+      switchRow("Blur the screen behind the lyrics", "Your compositor's blur (niri, KDE, Hyprland) behind the lyrics. Its strength comes from the compositor's settings.", () => b.glass_enabled, (v) => { b.glass_enabled = v; }, true),
+      dep(sliderRow("Padding", "Extra space around the text that the blur covers.", "blur.glass_padding", 0, 120, 2, "px")),
+    ];
+  }
   const blocked = S.allow_capture;
   const on = b.glass_enabled && !blocked;
   const dep = (r: HTMLElement) => { if (!on) r.classList.add("off"); return r; };
@@ -332,17 +350,49 @@ function glassRows(): Node[] {
 
 function startupRows(): Node[] {
   return [
-    switchRow("Start with Windows", "Runs quietly in the tray when you sign in.", () => S.autostart, async (v) => {
+    switchRow(LINUX ? "Start when you log in" : "Start with Windows", "Runs quietly in the tray when you sign in.", () => S.autostart, async (v) => {
       S.autostart = v;
       try { await invoke("set_autostart", { enabled: v }); } catch (e) { console.error(e); }
     }),
-    switchRow(
+    // On Linux the compositor decides what screenshots and screen sharing see (niri: a block-out-from rule).
+    ...(LINUX ? [] : [switchRow(
       "Allow being captured",
       "Off: the overlay is invisible in screenshots, recordings and screen sharing. On: it shows up in them, and glass blur is turned off because it would blur itself.",
       () => S.allow_capture, (v) => { S.allow_capture = v; }, true,
-    ),
+    )]),
     switchRow("Hide over fullscreen apps", "Games and fullscreen videos. Turn off to keep lyrics on top of everything.", () => S.hide_in_fullscreen, (v) => { S.hide_in_fullscreen = v; }),
   ];
+}
+
+async function clearCache() {
+  try {
+    await invoke("clear_cache");
+    cacheCleared = true;
+    cacheNotice = null;
+  } catch (e) {
+    console.error(e);
+    alert(`Could not clear the cache: ${e}`);
+  }
+  render();
+}
+
+function clearCacheButton() {
+  const b = h("button", { class: "btn", type: "button", textContent: cacheCleared ? "Cleared" : "Clear cache", disabled: cacheCleared });
+  b.onclick = clearCache;
+  return b;
+}
+
+function cacheNoticeBox() {
+  const clear = h("button", { class: "btn primary", type: "button", textContent: "Clear cache" });
+  clear.onclick = clearCache;
+  const dismiss = h("button", { class: "btn", type: "button", textContent: "Not now" });
+  dismiss.onclick = async () => {
+    cacheNotice = null;
+    render();
+    try { await invoke("dismiss_cache_notice"); } catch (e) { console.error(e); }
+  };
+  const text = h("div", {}, `Updated to version ${cacheNotice}. Clearing the lyrics cache might improve your lyrics: songs you played before keep the lyrics saved by the older version.`);
+  return h("div", { class: "info notice", html: icon("arrow_reset") }, text, h("div", { class: "actions" }, dismiss, clear));
 }
 
 function resetButton() {
@@ -361,7 +411,7 @@ function resetButton() {
 const WIZARD: { title: string; lead: string; build: () => Node[] }[] = [
   {
     title: "Play a song",
-    lead: "Lyrics appear for whatever Windows reports as playing.",
+    lead: LINUX ? "Lyrics appear for whatever your players report as playing (MPRIS)." : "Lyrics appear for whatever Windows reports as playing.",
     build: () => [
       h("div", { class: "info", html: `${icon("play")}<div>Start music in Spotify (desktop or web), YouTube Music, or most other players. Synced lyrics come from Spicy Lyrics, Unison and LRCLIB; no account is needed.</div>` }),
       h("div", { class: "info", html: `${icon("checkmark_circle")}<div>The overlay is already on your screen with sample lyrics. It is the live preview for everything you change here.</div>` }),
@@ -414,6 +464,7 @@ function render() {
     });
     nav.append(h("div", { class: "note" }, "Your overlay is the live preview. It stays on screen while this window is open."));
     const p = PAGES[tab];
+    if (cacheNotice) scroll.append(cacheNoticeBox());
     scroll.append(h("h1", {}, p.title));
     if (p.lead) scroll.append(h("p", { class: "lead" }, p.lead));
     scroll.append(...p.build());
@@ -428,9 +479,12 @@ async function start() {
   await rebase();
   wizard = !S.setup_done;
   render();
-  // Wait one frame so the first paint is done before the window appears.
+  // Wait one frame so the first paint is done before the window appears. WebKitGTK (Linux) runs no animation
+  // frames while the window is hidden, so a timer shows it there; showing twice is harmless.
   requestAnimationFrame(() => invoke("show_window"));
+  if (LINUX) setTimeout(() => invoke("show_window"), 100);
   touch(false); // show the overlay preview right away
+  try { cacheNotice = await invoke("cache_notice"); if (cacheNotice) render(); } catch (e) { console.error(e); }
   try { monitors = await invoke("list_monitors"); render(); } catch (e) { console.error(e); }
   try { mediaApps = await invoke("list_media_apps"); render(); } catch (e) { console.error(e); }
   // Font scan is slow; fill the dropdown once it arrives.

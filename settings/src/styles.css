@@ -55,6 +55,9 @@ h3 { margin: 24px 0 8px; font-size: 14px; line-height: 20px; font-weight: 600; }
 .row.choice[aria-checked=true] .radio::after { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
 .info { display: flex; gap: 12px; padding: 12px 16px; border-radius: 4px; background: var(--card); border: 1px solid var(--card-stroke); color: var(--t2); }
 .info svg { flex: none; color: var(--accent); }
+.info.notice { flex-wrap: wrap; align-items: center; margin-bottom: 16px; border-color: var(--accent); }
+.info.notice > div:first-of-type { flex: 1; min-width: 240px; }
+.info.notice .actions { display: flex; gap: 8px; margin-left: auto; }
 
 /* slider */
 input[type=range] { -webkit-appearance: none; appearance: none; width: 180px; height: 24px; background: none; margin: 0; --pct: 50%; }

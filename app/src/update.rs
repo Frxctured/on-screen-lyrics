@@ -3,8 +3,6 @@ use serde::Deserialize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const LATEST: &str = "https://api.github.com/repos/Frxctured/on-screen-lyrics/releases/latest";
 const EVERY: Duration = Duration::from_secs(24 * 3600);
@@ -31,9 +29,9 @@ pub fn newer(tag: &str, current: &str) -> bool {
     matches!((parse(tag), parse(current)), (Some(t), Some(c)) if t > c)
 }
 
-/// Posts `msg` to `hwnd` when a newer release exists. Wakes every minute so switching the setting on takes
+/// Runs `notify` (on this thread) when a newer release exists. Wakes every minute so switching the setting on takes
 /// effect soon; a request is made at most once per `EVERY`.
-pub fn spawn(hwnd: isize, msg: u32) {
+pub fn spawn(notify: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let mut last: Option<Instant> = None;
         loop {
@@ -44,9 +42,7 @@ pub fn spawn(hwnd: isize, msg: u32) {
                 if let Ok(Some(r)) = crate::lyrics::get::<Release>(LATEST, &[], None) {
                     if newer(&r.tag_name, env!("CARGO_PKG_VERSION")) {
                         *FOUND.lock().unwrap() = Some((r.tag_name, r.html_url));
-                        unsafe {
-                            let _ = PostMessageW(Some(HWND(hwnd as _)), msg, WPARAM(0), LPARAM(0));
-                        }
+                        notify();
                     }
                 }
             }

@@ -50,14 +50,7 @@ struct Hit {
 }
 
 fn cache_file(t: &Track) -> Option<PathBuf> {
-    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OnScreenLyrics");
-    // `cache` held line-only lyrics from before Spicy came first; LRCLIB entries there never expire, so they would
-    // keep songs from ever getting word timings.
-    static DROP_OLD: std::sync::Once = std::sync::Once::new();
-    DROP_OLD.call_once(|| {
-        let _ = std::fs::remove_dir_all(base.join("cache"));
-    });
-    let dir = base.join("cache2");
+    let dir = lyrics_core::cache_dir()?;
     std::fs::create_dir_all(&dir).ok()?;
     let name: String = format!("{} - {} - {}", t.artist, t.title, t.duration_s)
         .chars()
@@ -336,12 +329,16 @@ fn ttml_text(n: roxmltree::Node) -> String {
         .collect()
 }
 
-/// TTML (Apple Music style, as Unison and Better Lyrics Composer write it) to LRC. The first singer (`ttm:agent`) is
-/// the main voice; lines by any other singer are duet lines.
+/// TTML (Apple Music style, as Unison and Better Lyrics Composer write it) to LRC. The first singer declared in the
+/// head (`ttm:agent`, usually `v1`) is the main voice, even when another one sings first; lines by any other singer
+/// are duet lines. Without declarations, the first singer heard is the main voice.
 fn ttml_to_lrc(src: &str) -> Option<String> {
     let doc = roxmltree::Document::parse(src).ok()?;
     let mut out = String::new();
-    let mut main_agent = None;
+    let mut main_agent = doc
+        .descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "agent" && n.tag_name().namespace() == Some(TTM))
+        .and_then(|n| n.attribute((roxmltree::NS_XML_URI, "id")));
     for p in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "p") {
         let Some(start) = p.attribute("begin").and_then(ttml_time) else { continue };
         let agent = p.attribute((TTM, "agent"));
@@ -352,13 +349,7 @@ fn ttml_to_lrc(src: &str) -> Option<String> {
         let text = if syls.is_empty() { ttml_text(p).split_whitespace().collect::<Vec<_>>().join(" ") } else { syllable_text(&syls.iter().collect::<Vec<_>>()) };
         out.push_str(&format!("{}{side}{text}\n", lrc_stamp(start)));
         if !bg.is_empty() {
-            // TTML wraps background vocals in parentheses; the overlay draws them apart already
-            if let Some(f) = bg.first_mut() {
-                f["Text"] = f["Text"].as_str().unwrap_or("").trim_start_matches('(').into();
-            }
-            if let Some(l) = bg.last_mut() {
-                l["Text"] = l["Text"].as_str().unwrap_or("").trim_end_matches(')').into();
-            }
+            // Shown as written: parentheses stay if the lyric has them.
             out.push_str(&format!("{}{}\n", lrc::BG_TAG, syllable_text(&bg.iter().collect::<Vec<_>>())));
         }
     }
@@ -582,6 +573,17 @@ mod tests {
     }
 
     #[test]
+    fn ttml_main_voice_is_the_first_declared_singer() {
+        // v2 sings first, but v1 is declared first: v1 is the main voice, v2 the duet side.
+        let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><head><metadata>
+<ttm:agent xml:id="v1" type="person"/><ttm:agent xml:id="v2" type="other"/></metadata></head><body><div>
+<p begin="1" ttm:agent="v2">intro</p><p begin="2" ttm:agent="v1">main</p></div></body></tt>"#;
+        let f = parse(&ttml_to_lrc(ttml).unwrap());
+        let got: Vec<(&str, bool)> = f.lines.iter().map(|l| (l.text.as_str(), l.second)).collect();
+        assert_eq!(got, vec![("intro", true), ("main", false)]);
+    }
+
+    #[test]
     fn unison_ttml_becomes_lrc_with_credit() {
         let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
 <p begin="1.5s" ttm:agent="v1"><span begin="00:01.500" end="00:01.800">Hel</span><span begin="0:01.800" end="0:02.000">lo</span> <span begin="2.5" end="3">world</span><span ttm:role="x-translation">Hallo Welt</span><span ttm:role="x-bg"><span begin="3.1" end="3.5">(Ooh</span> <span begin="3.5" end="4">ooh)</span></span></p>
@@ -597,7 +599,7 @@ mod tests {
         assert_eq!(got, vec![(1500, "Hello world", false), (65250, "again", true), (70000, "Just a line", false)]);
         let syls: Vec<(i64, i64, &str)> = f.lines[0].syls.iter().map(|s| (s.start_ms, s.end_ms, s.text.as_str())).collect();
         assert_eq!(syls, vec![(1500, 1800, "Hel"), (1800, 2000, "lo "), (2500, 3000, "world")]);
-        assert_eq!(f.lines[0].bg_text(), "Ooh ooh");
+        assert_eq!(f.lines[0].bg_text(), "(Ooh ooh)"); // as written
         assert_eq!(f.credit.as_deref(), Some("Lyrics from Unison, synced by ann x"));
         assert_eq!(f.links, vec![
             ("Lyrics on Unison".to_string(), "https://unison.betterlyrics.org/song/Ugr4KKK_SqY".to_string()),

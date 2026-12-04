@@ -1,4 +1,4 @@
-# Builds the Windows release and attaches it to a GitHub release.
+# Builds the Windows and Linux releases and attaches them to a GitHub release.
 # Push a tag like v0.1.0 to publish; run it by hand (Actions > Release > Run workflow) for a test build artifact only.
 name: Release
 
@@ -58,3 +58,70 @@ jobs:
         with:
           files: target/release/bundle/nsis/*-setup.exe
           generate_release_notes: true
+
+  linux:
+    # After Windows: both add files to the same release, and the Windows job creates it (with the notes).
+    needs: windows
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: settings/package-lock.json
+
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libdbus-1-dev libwayland-dev fonts-dejavu-core rpm
+
+      - name: Check the Spicy Lyrics key
+        env:
+          SL_PK: ${{ secrets.SL_PK }}
+        run: |
+          # Without it the release silently falls back to Unison and LRCLIB only.
+          if [ -z "$SL_PK" ]; then echo "Repository secret SL_PK is missing"; exit 1; fi
+
+      - name: Test
+        run: cargo test -p app -p lyrics-core
+
+      - name: Build overlay
+        env:
+          SL_PK: ${{ secrets.SL_PK }}
+        run: cargo build --release -p app --bin OnScreenLyrics
+
+      - name: Build settings app and packages
+        working-directory: settings
+        run: |
+          npm ci
+          npm run tauri build -- --bundles deb,rpm
+
+      # For distributions without deb or rpm (Arch and others): both programs side by side, run OnScreenLyrics.
+      - name: Archive
+        run: |
+          name=OnScreenLyrics-${{ github.ref_name }}-linux-x86_64
+          mkdir -p "$name"
+          cp target/release/OnScreenLyrics target/release/on-screen-lyrics-settings README.md LICENSE "$name"/
+          tar czf "$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OnScreenLyrics-${{ github.ref_name }}-linux-x86_64
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
+            OnScreenLyrics-*-linux-x86_64.tar.gz
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
+            OnScreenLyrics-*-linux-x86_64.tar.gz

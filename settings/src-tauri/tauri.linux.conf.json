@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "mainBinaryName": "on-screen-lyrics-settings",
+  "bundle": {
+    "targets": [
+      "deb",
+      "rpm"
+    ],
+    "resources": {
+      "../../target/release/OnScreenLyrics.exe": null,
+      "../../target/release/OnScreenLyrics": "OnScreenLyrics"
+    }
+  }
+}
