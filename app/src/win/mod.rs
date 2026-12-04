@@ -211,6 +211,9 @@ fn apply_settings(ui: &mut Ui, mut s: Settings) {
     ui.origin = origin;
     media::set_follow(s.follow, &s.follow_app);
     update::ENABLED.store(s.check_updates, std::sync::atomic::Ordering::Relaxed);
+    if crate::lyrics::set_prefer_spicy(s.lyrics_source == lyrics_core::LyricsSource::Spicy) {
+        media::retry(); // the current song is looked up again from the new first source
+    }
     unsafe {
         if s.hide_in_fullscreen {
             SetTimer(Some(ui.hwnd), TIMER_FULLSCREEN, 1000, None);
@@ -641,6 +644,7 @@ pub fn run() -> Result<()> {
             if let Some(ui) = u.borrow().as_ref() {
                 media::set_follow(ui.settings.follow, &ui.settings.follow_app); // before the worker's first poll
                 update::ENABLED.store(ui.settings.check_updates, std::sync::atomic::Ordering::Relaxed); // before the first check
+                crate::lyrics::set_prefer_spicy(ui.settings.lyrics_source == lyrics_core::LyricsSource::Spicy); // before the first lookup
                 if ui.settings.hide_in_fullscreen {
                     SetTimer(Some(hwnd), TIMER_FULLSCREEN, 1000, None);
                 }

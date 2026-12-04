@@ -317,6 +317,7 @@ const PAGES: Page[] = [
     build: () => [
       group("Timing", sliderRow("Sync offset", "Positive values show each line earlier. Use it if lyrics feel late.", "sync_offset_ms", -3000, 3000, 10, "ms")),
       group("Player", ...playerRows()),
+      group("Lyrics", segRow<"unison" | "spicy">("Preferred source", "Asked first for word-by-word lyrics. The other is used when it has none, then LRCLIB. Songs already played keep their lyrics until the cache is cleared.", [["unison", "Unison"], ["spicy", "Spicy Lyrics"]], () => S.lyrics_source, (v) => { S.lyrics_source = v; })),
       group("Content", segRow<"off" | "first" | "first-last">("Profanity filter", "Masks swear words from a built-in list.", [["off", "Off"], ["first", "f***"], ["first-last", "f**k"]], () => S.profanity, (v) => { S.profanity = v; })),
       group("Startup and privacy", ...startupRows()),
       group("Updates", switchRow("Check for updates", "Asks GitHub once a day whether a new version is out.", () => S.check_updates, (v) => { S.check_updates = v; })),

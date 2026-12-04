@@ -219,6 +219,9 @@ impl App {
         self.gfx.apply(&s, rect.w, rect.h);
         media::set_follow(s.follow, &s.follow_app);
         update::ENABLED.store(s.check_updates, std::sync::atomic::Ordering::Relaxed);
+        if crate::lyrics::set_prefer_spicy(s.lyrics_source == lyrics_core::LyricsSource::Spicy) {
+            media::retry(); // the current song is looked up again from the new first source
+        }
         self.refresh();
         self.draw();
         self.sync_tray();

@@ -1,15 +1,24 @@
-//! Lyrics lookup with an on-disk cache: word-synced lyrics from Spicy Lyrics, then Unison, then LRCLIB. Blocking: call
+//! Lyrics lookup with an on-disk cache: word-synced lyrics from Unison and Spicy Lyrics (preferred one first), then LRCLIB. Blocking: call
 //! from a worker thread.
 use crate::lrc::{self, Line};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Spicy Lyrics publishable key (`sl_pk_...`), set by build.rs from `SL_PK`. Public by design: it ships in the app.
 /// Empty disables the source.
 const SPICY_KEY: &str = env!("SL_PK");
+
+/// Mirrors `Settings::lyrics_source`: Spicy Lyrics is asked before Unison when set.
+pub static PREFER_SPICY: AtomicBool = AtomicBool::new(false);
+
+/// Sets the source asked first. True when it changed, so the current song can be looked up again.
+pub fn set_prefer_spicy(spicy: bool) -> bool {
+    PREFER_SPICY.swap(spicy, Ordering::Relaxed) != spicy
+}
 
 pub fn has_spicy_key() -> bool {
     !SPICY_KEY.is_empty()
@@ -362,23 +371,23 @@ fn ttml_to_lrc(src: &str) -> Option<String> {
 
 type Got = Result<Option<(String, bool)>, ()>;
 
-/// Chooses what to show and whether to cache it: word-synced lyrics from Spicy, then Unison; else LRCLIB; else line
-/// lyrics from Spicy, then Unison. `None` is a temporary failure. A result picked while Spicy or Unison failed is not
-/// cached, so the next play asks them again.
-fn pick(spicy: Got, unison: impl FnOnce() -> Got, lrclib: impl FnOnce() -> Result<Option<String>, ()>) -> Option<(String, bool)> {
+/// Chooses what to show and whether to cache it: word-synced lyrics from the preferred source (`first`), then the
+/// other (`second`); else LRCLIB; else line lyrics from `first`, then `second`. `None` is a temporary failure. A
+/// result picked while Spicy or Unison failed is not cached, so the next play asks them again.
+fn pick(first: Got, second: impl FnOnce() -> Got, lrclib: impl FnOnce() -> Result<Option<String>, ()>) -> Option<(String, bool)> {
     let word = |r: &Got| matches!(r, Ok(Some((_, true))));
-    if word(&spicy) {
-        return spicy.ok().flatten().map(|(s, _)| (s, true));
+    if word(&first) {
+        return first.ok().flatten().map(|(s, _)| (s, true));
     }
-    let unison = unison();
-    if word(&unison) {
-        return unison.ok().flatten().map(|(s, _)| (s, true));
+    let second = second();
+    if word(&second) {
+        return second.ok().flatten().map(|(s, _)| (s, true));
     }
-    let keep = spicy.is_ok() && unison.is_ok();
+    let keep = first.is_ok() && second.is_ok();
     let lrclib = lrclib();
     let all_answered = keep && lrclib.is_ok();
     let line = |r: Got| r.ok().flatten().map(|(s, _)| s);
-    match lrclib.ok().flatten().or_else(|| line(spicy)).or_else(|| line(unison)) {
+    match lrclib.ok().flatten().or_else(|| line(first)).or_else(|| line(second)) {
         Some(s) => Some((s, keep)),
         None => all_answered.then(|| (String::new(), true)),
     }
@@ -444,7 +453,8 @@ pub fn fetch(t: &Track) -> Found {
         }
     }
     // Temporary failure: show the old LRCLIB lyrics if there are any, and retry next time the song plays.
-    let Some((text, keep)) = pick(spicy(t), || unison(t), || lrclib(t)) else {
+    let picked = if PREFER_SPICY.load(Ordering::Relaxed) { pick(spicy(t), || unison(t), || lrclib(t)) } else { pick(unison(t), || spicy(t), || lrclib(t)) };
+    let Some((text, keep)) = picked else {
         crate::dlog("pick: temporary failure, not cached");
         return stale.map(|s| parse(&s)).unwrap_or_default();
     };
@@ -523,18 +533,18 @@ mod tests {
     fn pick_table() {
         let s = |v: &str, w: bool| -> Got { Ok(Some((v.to_string(), w))) };
         let lrc = || Ok(Some("C".to_string()));
-        // generic, so one name serves both the Unison and the LRCLIB argument
+        // generic, so one name serves both the second-source and the LRCLIB argument
         fn none<T>() -> Result<Option<T>, ()> { Ok(None) }
         fn err<T>() -> Result<Option<T>, ()> { Err(()) }
         let r = |s: &str, c: bool| Some((s.to_string(), c));
         let no_lrclib = || panic!("LRCLIB must not be asked");
-        // Spicy word-synced wins; Unison and LRCLIB are not asked
-        assert_eq!(pick(s("W", true), || panic!("Unison must not be asked"), no_lrclib), r("W", true));
-        // Unison word-synced beats LRCLIB and Spicy line lyrics
+        // the first source word-synced wins; the second and LRCLIB are not asked
+        assert_eq!(pick(s("W", true), || panic!("the second source must not be asked"), no_lrclib), r("W", true));
+        // the second source word-synced beats LRCLIB and the first source's line lyrics
         assert_eq!(pick(Ok(None), || s("U", true), no_lrclib), r("U", true));
         assert_eq!(pick(s("L", false), || s("U", true), no_lrclib), r("U", true));
         assert_eq!(pick(Err(()), || s("U", true), no_lrclib), r("U", true));
-        // no word timings anywhere: LRCLIB, then Spicy line, then Unison line
+        // no word timings anywhere: LRCLIB, then the first source's line lyrics, then the second's
         assert_eq!(pick(s("L", false), none, lrc), r("C", true));
         assert_eq!(pick(s("L", false), || s("UL", false), none), r("L", true));
         assert_eq!(pick(s("L", false), none, err), r("L", true));
@@ -543,7 +553,7 @@ mod tests {
         assert_eq!(pick(Ok(None), none, lrc), r("C", true));
         assert_eq!(pick(Ok(None), none, none), r("", true));
         assert_eq!(pick(Ok(None), none, err), None);
-        // Spicy or Unison failed: show a fallback but do not cache it
+        // the first or second source failed: show a fallback but do not cache it
         assert_eq!(pick(Err(()), none, lrc), r("C", false));
         assert_eq!(pick(Ok(None), err, lrc), r("C", false));
         assert_eq!(pick(s("L", false), err, none), r("L", false));

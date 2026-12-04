@@ -5,7 +5,7 @@ Synced lyrics for whatever is playing, drawn as a transparent, click-through ove
 ## How it works
 
 - **Now playing:** Windows media controls (SMTC), or MPRIS on Linux. Works with Spotify, browsers and most players.
-- **Lyrics:** word-synced lyrics from [Spicy Lyrics](https://spicylyrics.org), then from [Unison](https://unison.betterlyrics.org) (Better Lyrics' community lyrics), then [LRCLIB](https://lrclib.net), then line-synced lyrics from Spicy Lyrics or Unison. Spicy Lyrics and Unison results are credited on the overlay, with links in the tray menu.
+- **Lyrics:** word-synced lyrics from [Unison](https://unison.betterlyrics.org) (Better Lyrics' community lyrics), then from [Spicy Lyrics](https://spicylyrics.org) (the order can be swapped in settings), then [LRCLIB](https://lrclib.net), then line-synced lyrics from Unison or Spicy Lyrics. Spicy Lyrics and Unison results are credited on the overlay, with links in the tray menu.
 - **Overlay:** native Direct2D/DirectWrite window with optional glass blur of the desktop behind the text. It is hidden from screenshots and screen sharing unless "Allow being captured" is on.
 - **Overlay on Linux:** a layer-shell surface drawn on the CPU (cosmic-text, tiny-skia). It needs a compositor with wlr-layer-shell: niri, KDE Plasma, Hyprland, Sway and others, but not GNOME. The glass blur is the compositor's own blur, where it offers one (ext-background-effect, for example niri), and the compositor decides what screenshots and screen sharing see (niri: a `block-out-from` window rule).
 - **Look:** word-by-word highlight when the lyrics have word timings, duet lines on opposite sides, background vocals as small lines, an optional glow, left/centre/right alignment and an optional profanity filter.

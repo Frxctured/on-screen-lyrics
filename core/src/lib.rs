@@ -108,6 +108,16 @@ pub enum Follow {
     Only,
 }
 
+/// Which lyrics source is asked first. The other is still asked when the first has no word-synced lyrics.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LyricsSource {
+    /// Unison (Better Lyrics' community lyrics).
+    #[default]
+    Unison,
+    Spicy,
+}
+
 /// Background vocal lines use the other-lines font size times this.
 pub const BG_SCALE: f32 = 0.8;
 
@@ -261,6 +271,8 @@ pub struct Settings {
     pub hide_in_fullscreen: bool,
     /// Ask GitHub once a day whether a newer release is out.
     pub check_updates: bool,
+    #[serde(deserialize_with = "or_default")]
+    pub lyrics_source: LyricsSource,
 }
 
 impl Default for Settings {
@@ -291,6 +303,7 @@ impl Default for Settings {
             follow_app: String::new(),
             hide_in_fullscreen: true,
             check_updates: true,
+            lyrics_source: LyricsSource::Unison,
         }
     }
 }
@@ -728,6 +741,15 @@ mod tests {
         assert!(!s.hide_in_fullscreen);
         // A bool needs no clamping; a non-bool value must not survive loading.
         assert!(serde_json::from_str::<Settings>(r#"{"hide_in_fullscreen":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn lyrics_source_defaults_to_unison() {
+        assert_eq!(Settings::default().lyrics_source, LyricsSource::Unison);
+        let s: Settings = serde_json::from_str(r#"{"lyrics_source":"spicy"}"#).unwrap();
+        assert_eq!(s.lyrics_source, LyricsSource::Spicy);
+        let s: Settings = serde_json::from_str(r#"{"lyrics_source":"nope"}"#).unwrap();
+        assert_eq!(s.lyrics_source, LyricsSource::Unison);
     }
 
     #[test]
